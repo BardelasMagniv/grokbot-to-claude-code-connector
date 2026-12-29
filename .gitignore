@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.npm-cache/
+.connector/
+state.json*
+model-defaults.json*
+*.log
+logs/
+.mcp_token
+.tmp-*/
+*.tgz

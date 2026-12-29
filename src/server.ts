@@ -1,0 +1,115 @@
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import { attachments } from "./attachments.ts";
+import { name, version, selectEngine } from "./config.ts";
+import type { Engines } from "./engines.ts";
+import { ConnectorError, failure } from "./errors.ts";
+
+const engine = z.enum(["claude", "codex"]);
+const text = z.string().trim().min(1).max(500).regex(/^[^-\x00-\x1f][^\x00-\x1f]*$/);
+const prompt = z.string().trim().min(1).max(24000).regex(/^[^\0]+$/);
+const effort = z.enum(["low", "medium", "high", "xhigh", "max"]).optional();
+const repo = text.optional().describe("GitHub owner/name. Defaults to DEFAULT_REPO.");
+const target = { engine, session_id: z.string().min(1).max(500) };
+const metadata = { repo, branch: text.optional(), label: text.optional() };
+const pct = z.number().min(0).max(100).optional();
+const bool = z.boolean().optional();
+type Result = Record<string, unknown>;
+
+function sessionId(engine: string, value: string) {
+  const pattern = engine === "claude"
+    ? /^(?:https:\/\/claude\.ai\/code\/)?((?:session|cse)_[a-zA-Z0-9_-]{8,})\/?(?:\?\S*)?$/
+    : /^(?:https:\/\/chatgpt\.com\/codex\/tasks\/)?(task_[a-zA-Z0-9_-]{8,})\/?(?:\?\S*)?$/;
+  const id = pattern.exec(value)?.[1];
+  if (!id) throw new ConnectorError("INVALID_SESSION", "Pass a valid " + engine + " cloud ID or session URL.");
+  return id;
+}
+
+export function createServer(engines: Engines) {
+  const server = new Server({ name, version }, { capabilities: { tools: {} } });
+  const tools: Tool[] = [];
+  const handlers = new Map<string, (raw: unknown) => Promise<Result>>();
+
+  function tool<S extends z.ZodRawShape>(name: string, description: string, shape: S,
+    handle: (input: z.output<z.ZodObject<S>>) => Result | Promise<Result>) {
+    const schema = z.strictObject(shape);
+    const { $schema, ...json } = z.toJSONSchema(schema, { target: "draft-7", io: "input" });
+    tools.push({ name, description, inputSchema: json as Tool["inputSchema"] });
+    handlers.set(name, async raw => {
+      const parsed = schema.safeParse(raw);
+      if (!parsed.success) throw new ConnectorError("INVALID_ARGUMENT", "Invalid tool arguments.", {
+        issues: parsed.error.issues.map(i => ({ field: i.path.join("."), code: i.code })),
+      });
+      const input = parsed.data;
+      if ("session_id" in input && typeof input.session_id === "string" && "engine" in input) {
+        Object.assign(input, { session_id: sessionId(String(input.engine), input.session_id) });
+      }
+      const result = await handle(input);
+      if (result.ok === false) {
+        const { ok, reason, error, ...details } = result;
+        throw new ConnectorError(result.supported === false ? "UNSUPPORTED" : "COMMAND_FAILED",
+          String(reason || error || "Operation failed."), details);
+      }
+      return { ok: true, ...result };
+    });
+  }
+
+  tool("list_sessions", "List Claude picker and tracked sessions, or a page of Codex Cloud tasks.", {
+    engine: z.enum(["all", "claude", "codex"]).optional(), env_id: text.optional(),
+    limit: z.number().int().min(1).max(20).optional(), cursor: text.optional(),
+  }, args => engines.listSessions(args));
+  tool("get_session", "Inspect status, inferred Claude activity and GitHub signals, or an optional Codex diff.", {
+    ...target, repo, include_diff: bool, attempt: z.number().int().positive().optional(),
+  }, args => engines.getSession(args));
+  tool("start_session", "Start a cloud session once. Binary attachments publish a dedicated Git branch when enabled.", {
+    engine, prompt, ...metadata, attachments, base_sha: text.optional(), model: text.optional(), effort,
+    permission_mode: z.enum(["acceptEdits", "auto", "default", "dontAsk", "plan"]).optional(),
+    environment_id: text.optional(), name: text.optional(), attempts: z.number().int().min(1).max(4).optional(),
+    repo_dir: text.optional(), working_dir: text.optional(), allow_local_upload: bool,
+  }, args => engines.startSession(args));
+  tool("send_message", "Queue a Claude follow-up. Codex Cloud follow-ups require the web UI.", {
+    ...target, message: prompt, attachments, repo,
+  }, args => engines.sendMessage(args));
+  tool("send_slash_command", "Queue a Claude slash command as a follow-up. Execution depends on cloud support.", {
+    ...target, command: text, args: z.string().max(4000).optional(),
+  }, args => engines.sendSlashCommand(args));
+  tool("respond_approval", "Return the web UI link. The cloud CLIs cannot answer approvals.", {
+    ...target, decision: z.enum(["approve", "deny"]), reason: text.optional(),
+  }, args => engines.respondApproval(args));
+  tool("stop_session", "Return the web UI link. Cloud cancellation is unsupported by the CLIs.", target,
+    args => engines.stopSession(args));
+  tool("archive_session", "Return the web UI link. Cloud archiving is unsupported by the CLIs.", target,
+    args => engines.archiveSession(args));
+  tool("track_session", "Register an existing session for polling and optional webhooks.", {
+    ...target, ...metadata, title: text.optional(), status: text.optional(), notes: text.optional(),
+  }, args => ({ tracked: engines.trackSession(args) }));
+  tool("engine_status", "Check CLI versions, sanitized authentication state, policy, polling and capabilities.", {},
+    () => engines.getEngineStatus());
+  tool("select_engine", "Recommend an engine using policy and caller-supplied availability and quota signals.", {
+    claude_available: bool, claude_exhausted: bool, claude_remaining_pct: pct,
+    codex_available: bool, codex_exhausted: bool, codex_remaining_pct: pct, simple_task: bool,
+  }, args => selectEngine(args));
+  tool("set_default_model", "Save defaults for future starts. Codex Cloud may ignore CLI config.", {
+    engine, model: text, effort,
+  }, args => engines.setDefaultModel(args));
+  tool("get_default_model", "Read saved model and effort defaults and suggestions.", { engine: engine.optional() },
+    args => engines.getDefaultModels(args.engine));
+  tool("set_session_model", "Queue /model and optional /effort for a tracked Claude session.", {
+    ...target, model: text, effort,
+  }, args => engines.setSessionModel(args));
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    let data: Result;
+    try {
+      const handle = handlers.get(request.params.name);
+      if (!handle) throw new ConnectorError("UNKNOWN_TOOL", "Tool not found.");
+      data = await handle(request.params.arguments ?? {});
+    } catch (cause) {
+      data = failure(cause);
+    }
+    return { isError: data.ok === false, structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] };
+  });
+  return server;
+}

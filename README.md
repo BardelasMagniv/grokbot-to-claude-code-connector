@@ -1,1 +1,236 @@
 # grokbot-to-claude-code-connector
+
+An Apache-2.0 MCP server for starting and monitoring Claude Code cloud sessions and OpenAI Codex Cloud tasks. Queue follow-ups for Claude, inspect Codex diffs, attach files and receive signed status events. Any MCP host can use the same 14 tools over stdio or stateless Streamable HTTP.
+
+The connector runs the official CLIs under **your server account**. Work runs in the provider's cloud. Access, usage charges, repository permissions and feature availability follow that account. No separate model API key is required by the connector.
+
+## Capabilities
+
+| Operation | Claude Code cloud | Codex Cloud |
+| --- | --- | --- |
+| Start | `claude --cloud` in a Linux PTY | `codex cloud exec --env` |
+| List | Tracked sessions and picker titles | Live tasks, filter and pagination |
+| Status | Inferred from picker activity, GitHub PRs and commits | CLI status and available task metadata |
+| Message | Queue via `claude -p … --cloud <id>` | Web UI only |
+| Slash commands | Queued as messages, execution varies | Unsupported |
+| Start attachments | URL or opt-in Git branch | URL or opt-in Git branch |
+| Follow-up attachments | Same delivery as start | Unsupported, nothing uploaded |
+| Diff | Correlated PR links only | Unified diff, optionally by attempt, first 60,000 characters |
+| Model and effort | Launch flags, queued changes for tracked sessions | Launch config hints may be ignored, no mid-task CLI change |
+| Branch and base SHA | Prompt hints, no checkout guarantee | Branch flag, base SHA hint |
+| Stop, archive, approvals | Web UI | Web UI where available |
+| Full conversation | Web UI | Web UI |
+| Remaining quota | Caller supplies estimates | Caller supplies estimates |
+
+CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands and terminal screens can change. A queued message confirms submission only. Claude's local background process controls do not cancel cloud sessions.
+
+## Setup from source
+
+1. Use a Linux host with [Node.js](https://nodejs.org/en/download) 22.12+ and npm. Install Git, Bash and util-linux (`/usr/bin/script`) from your system packages. The PTY implementation targets Linux. On other platforms use a Linux host or VM and connect over HTTP.
+2. Install the engines you want using the [Claude Code installer](https://code.claude.com/docs/en/setup) and [Codex CLI installer](https://developers.openai.com/codex/cli/). Run the following as the account that will run the server. Skip the lines for unused engines.
+
+   ```sh
+   node --version
+   git --version
+   claude --version
+   claude auth login
+   claude auth status
+   codex --version
+   codex login
+   codex login status
+   codex cloud list --json --limit 1
+   ```
+
+3. Connect the target GitHub repository to your provider. Enable [Claude Code on the web](https://claude.ai/code) or create a [Codex Cloud environment](https://developers.openai.com/codex/cloud/environments/) for the repository and note its ID. Confirm your account still has access to the CLI cloud workflow. For Claude PR/commit signals install the [GitHub CLI](https://cli.github.com/) and run `gh auth login`. Git delivery also requires a working Git author identity and HTTPS push credentials, for example via `gh auth setup-git`.
+4. From this checkout, install dependencies and compile.
+
+   ```sh
+   npm ci
+   npm run build
+   cp .env.example .env
+   ```
+
+5. Edit `.env`. Set `DEFAULT_REPO` to your GitHub owner/name or pass `repo` with each start or registration. For Codex also set `CODEX_DEFAULT_ENV_ID` or supply `environment_id`. **Verify that the environment points at that repository.** The environment determines where Codex runs. The connector uses the repository argument for tracking and file delivery.
+6. Choose one transport per process.
+
+   ```sh
+   node --env-file=.env dist/index.js --stdio
+   # Or, for a shared server
+   node --env-file=.env dist/index.js --http
+   curl http://127.0.0.1:3917/health
+   ```
+
+Stdio is the default. An MCP host normally starts it and sends newline-delimited JSON-RPC on stdin. Diagnostics use stderr. HTTP accepts POST requests at `/mcp` and returns JSON. GET and DELETE on that route return 405. The unauthenticated `/health` returns version, uptime and CLI version-probe availability cached for 30 seconds. It does not check login.
+
+The package bin is `grokbot-to-claude-code-connector`. To use the compiled package locally, run `npm pack` and install that tarball in a client project. Then run `npx --no-install grokbot-to-claude-code-connector --stdio` with environment variables set. The server reads process environment variables. Node's `--env-file` explicitly loads a file. Use absolute paths when the client chooses the working directory.
+
+## Connect a client
+
+### Claude Desktop and Cursor
+
+For [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers), open Settings → Developer → Edit Config and merge this into `claude_desktop_config.json`. For [Cursor](https://cursor.com/docs/context/mcp), use the same block in `.cursor/mcp.json` or `~/.cursor/mcp.json`. Replace the paths and restart the client. Use a distinct state directory per running stdio process.
+
+```json
+{
+  "mcpServers": {
+    "cloud-coding": {
+      "command": "node",
+      "args": ["--env-file=/opt/connector/.env", "/opt/connector/dist/index.js", "--stdio"],
+      "env": { "STATE_DIR": "/opt/connector/.connector/desktop" }
+    }
+  }
+}
+```
+
+### Claude Code
+
+```sh
+claude mcp add --transport stdio cloud-coding -- node --env-file=/opt/connector/.env /opt/connector/dist/index.js --stdio
+claude mcp list
+```
+
+### Grok Bot
+
+In an MCP-enabled bot host, register the stdio command above or configure a Streamable HTTP server named `cloud-coding` with your reachable URL and an `Authorization: Bearer <token>` header. Enable the tools and call `engine_status`. If building the bot with [Grok remote MCP tools](https://docs.x.ai/developers/tools/remote-mcp), supply the endpoint as `server_url` in an MCP tool definition and provide authorization through the host's secret settings. Exact settings depend on the bot integration.
+
+### ChatGPT
+
+Follow the [custom MCP server guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). Use a public HTTPS endpoint such as `https://connector.example.org/mcp`. Put an authenticated TLS proxy in front of the loopback server. For clients requiring OAuth, terminate OAuth at the proxy, validate the user and inject the connector bearer token upstream. This server has no OAuth endpoints. Never expose an unauthenticated coding server to make discovery work.
+
+In Plugins, add a custom MCP server. In workspaces using the older Apps interface, enable Developer Mode under advanced settings if required and create a custom app/connector. Enter the HTTPS URL, configure matching authentication, scan tools and approve access. Workspace policy and plan may limit write tools. Test with `select_engine` before enabling starts.
+
+### Manus or another MCP client
+
+Use the host's custom MCP settings. Select stdio with the command and arguments above, or Streamable HTTP with the full `/mcp` URL and bearer header. For an SDK client, initialize, send `notifications/initialized`, then call `tools/list`. HTTP clients should accept both `application/json` and `text/event-stream`. See [the smoke script](scripts/smoke.mjs) for both handshakes. A client that supports only legacy SSE needs a different transport.
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `STATE_DIR` | `~/.config/grokbot-to-claude-code-connector` | Private writable directory for sessions, webhook queue, model defaults and Git stubs. The example uses `.connector`. |
+| `DEFAULT_REPO` | unset | GitHub owner/name or HTTPS GitHub repository URL |
+| `CODEX_DEFAULT_ENV_ID` | unset | Codex Cloud environment for starts |
+| `CLAUDE_BIN`, `CODEX_BIN`, `GH_BIN` | `claude`, `codex`, `gh` | Executable names on PATH or absolute paths, without arguments |
+| `CODEX_HOME` | `~/.codex` | Codex's own home, used to look up model suggestions |
+| `MCP_HOST`, `MCP_PORT` | `127.0.0.1`, `3917` | HTTP bind address and port |
+| `MCP_AUTH_TOKEN` | unset | HTTP bearer token, overrides file |
+| `MCP_TOKEN_FILE` | unset | File containing a plain token, read and trimmed on startup |
+| `POLL_INTERVAL_MS` | `180000` | Delay after a poll, 0 disables polling |
+| `CLAUDE_IDLE_ATTENTION_MIN` | `10` | Idle minutes before inferring attention may be needed |
+| `ENGINE_ORDER` | `claude,codex` | Both engines in preferred order |
+| `ENGINE_FALLBACK` | `unavailable,exhausted,quota_low` | Comma-separated reasons to skip an engine. Empty disables skipping. |
+| `QUOTA_LOW_PCT` | `10` | Inclusive low-quota threshold, integer 0–100 |
+| `SIMPLE_TASK_ENGINE` | unset | Put `claude` or `codex` first for `simple_task: true` |
+| `ATTACHMENT_MODE` | `url` | `off`, `url`, or `git` (URLs plus binary publication) |
+| `MAX_ATTACHMENT_MB` | `10` | Combined binary budget in MiB, integer 1–100 |
+| `ATTACHMENT_ALLOWED_DIRS` | empty | Colon-separated absolute roots for local files. Empty denies local paths. |
+| `CHECKOUT_ALLOWED_DIRS` | empty | Colon-separated absolute roots for Claude checkout overrides. Empty denies overrides. |
+| `WEBHOOK_URL` | unset | HTTP(S) receiver. Unset disables delivery. |
+| `WEBHOOK_SECRET` | unset | Optional HMAC-SHA256 signing key |
+
+`select_engine` evaluates caller-provided signals. Unknown values do not disqualify an engine. Zero remaining counts as exhausted. For example, use `ENGINE_ORDER=codex,claude`, `SIMPLE_TASK_ENGINE=claude` and `ENGINE_FALLBACK=unavailable,exhausted` to ignore low but nonzero quotas. The tool returns the evaluated order and reasons for skipped engines, or `NO_ENGINE`. It never starts work or changes the explicit engine on a launch.
+
+## Tools
+
+Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket placeholders with provider IDs or full session URLs. Start calls consume cloud resources.
+
+| Tool | Example arguments |
+| --- | --- |
+| `engine_status` | `{}` |
+| `select_engine` | `{"simple_task":true,"claude_remaining_pct":8,"codex_available":true}` |
+| `start_session` | `{"engine":"claude","repo":"sample/project","prompt":"Add a regression test","name":"Parser test","label":"bugfix","model":"sonnet","effort":"high"}` |
+| `start_session` | `{"engine":"codex","repo":"sample/project","environment_id":"<env>","branch":"main","attempts":1,"prompt":"Review the parser"}` |
+| `list_sessions` | `{"engine":"codex","limit":10,"env_id":"<env>"}` |
+| `get_session` | `{"engine":"codex","session_id":"<task>","include_diff":true,"attempt":1}` |
+| `track_session` | `{"engine":"claude","session_id":"<id>","repo":"sample/project","title":"Parser test","branch":"fix/parser","label":"bugfix"}` |
+| `send_message` | `{"engine":"claude","session_id":"<id>","message":"Also cover empty input"}` |
+| `send_slash_command` | `{"engine":"claude","session_id":"<id>","command":"/compact"}` |
+| `get_default_model` | `{}` |
+| `set_default_model` | `{"engine":"claude","model":"sonnet","effort":"medium"}` |
+| `set_session_model` | `{"engine":"claude","session_id":"<id>","model":"opus"}` |
+| `respond_approval` | `{"engine":"claude","session_id":"<id>","decision":"deny"}` |
+| `stop_session` | `{"engine":"codex","session_id":"<task>"}` |
+| `archive_session` | `{"engine":"claude","session_id":"<id>"}` |
+
+`list_sessions` defaults to both engines. Pass the returned Codex `cursor` to fetch another page. Claude picker rows lack IDs. Use `track_session` with the ID and exact title to enable monitoring. An untracked Claude lookup needs `repo` or a default. Picker titles can collide. A recent PR or commit can suggest completion even when work continues. Verify important decisions in the provider UI.
+
+Claude starts normally use an empty Git stub with the configured GitHub remote. Optional `working_dir` (alias `repo_dir`) selects an allowed checkout. Setting `allow_local_upload: true` with that checkout permits automated trust and repository upload prompts. Review the entire checkout before enabling this. `environment_id` can select a Claude self-hosted environment. `permission_mode` is optional. Both engines accept `base_sha` as context. New sessions use CLI model defaults until configured. Omitting effort on a default update preserves its previous value.
+
+Tool responses include JSON as text and structured content. Failures set MCP `isError`. Unsupported controls include the UI link in `error.details.session_url`, for example
+
+```json
+{"ok":false,"error":{"code":"UNSUPPORTED","message":"Use the provider web UI.","retryable":false,"details":{"session_url":"<url>"}}}
+```
+
+## Attachments
+
+Pass up to ten entries with a start or Claude message. Each entry must use exactly one form.
+
+```json
+{
+  "engine": "claude",
+  "repo": "sample/project",
+  "prompt": "Compare the screenshot with the specification",
+  "attachments": [
+    {"url":"https://example.org/demo.mp4"},
+    {"path":"/srv/inputs/screenshot.png"},
+    {"data_base64":"SGVsbG8=","filename":"spec.txt","mime_type":"text/plain"}
+  ]
+}
+```
+
+* **URLs** are included in the prompt. The server never downloads them. Use accessible HTTP(S) links without credentials. Provider network policies may prevent retrieval. URL targets are outside the byte budget.
+* **Files, images and videos** require explicit `ATTACHMENT_MODE=git`. For the example set `ATTACHMENT_ALLOWED_DIRS=/srv/inputs` too. Local paths refer to the server host. The connector resolves real paths, rejects traversal, requires regular files and sanitizes names. Use standard padded base64. MIME types are descriptive and do not trigger conversion.
+* Each batch uses a temporary repository, a new root commit and a random `connector-attachments/<uuid>` branch in the target repository. The connector checks the remote default ref and aborts if it cannot determine it. It pushes only the dedicated ref, without force. The prompt explains how to fetch and read the files without merging. The cloud sandbox needs Git access. For follow-ups the tracked repo takes precedence over `repo` and the default.
+* The result includes one `attachments` entry per input, in order, with `method` and either `url` or `repo`, `branch`, `path` and `bytes`. Publication can succeed even if launch fails. Check error details and delete obsolete branches yourself. Branches share repository visibility and may trigger CI. Deletion cannot guarantee erasure from Git history, caches or clones.
+* Claude's `--file` downloads existing provider file IDs at startup. It does not supply a local-file upload path. Codex's `--image` is a local `exec` feature absent from `cloud exec`. Neither engine is promised direct visual input. A video is a file the agent may inspect with available tools. The connector does not play, transcode or extract frames.
+* HTTP request size and the stdio input buffer are capped at the base64 budget plus 256 KiB. Clients, proxies, Git hosts and provider sandboxes can impose smaller limits.
+
+## Webhooks and state
+
+Set `WEBHOOK_URL` to receive one JSON POST per event. Optional `WEBHOOK_SECRET` enables signing. Only started or explicitly tracked sessions are polled. Event types are `finished`, `yielded`, `question`, `approval` and `error`. Claude idle signals yield an inferred event. The CLI does not expose exact approval or question text.
+
+```json
+{
+  "event_id":"<stable hex digest>",
+  "engine":"codex",
+  "session_id":"<task>",
+  "event":"finished",
+  "summary":"Task ready for review",
+  "label":"bugfix",
+  "session_url":"<provider URL>",
+  "timestamp":"2026-01-01T00:00:00.000Z",
+  "sent_at":"1767225600"
+}
+```
+
+`label` is optional. `timestamp` records event creation. Each attempt sets `X-Connector-Timestamp` to the Unix seconds string in `sent_at`, and `X-Connector-Event-Id` and `Idempotency-Key` to `event_id`. Verify the **raw** request bytes before processing. An example for Node with lowercase request headers follows.
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verify(rawBody, headers, secret) {
+  const expected = Buffer.from("sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex"));
+  const actual = Buffer.from(headers["x-connector-signature"] || "");
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw Error("Bad signature");
+  const event = JSON.parse(rawBody.toString("utf8"));
+  if (event.sent_at !== headers["x-connector-timestamp"] ||
+      !/^\d+$/.test(event.sent_at) || Math.abs(Date.now() / 1000 - Number(event.sent_at)) > 300) {
+    throw Error("Expired timestamp");
+  }
+  return event;
+}
+```
+
+Persist the event ID atomically with your handling and return 2xx for accepted or already processed events. Failed requests, including non-2xx responses, retry with exponential backoff and jitter, starting around half a second and leveling off around five minutes. Redirects are rejected. The connector stores pending deliveries and delivered keys across restarts. A lost acknowledgement or a crash between remote acceptance and local persistence can repeat a request. Receiver deduplication is essential.
+
+Use **one running process per state directory**. Use HTTP for multiple simultaneous clients sharing state. Session records, pending events and receipts live in `state.json`, model defaults in `model-defaults.json`. Writes use fsynced temporary files, atomic replacement and a `.bak` mirror. A corrupt primary recovers from the mirror. If both are corrupt, restore from a trusted backup. Delivered keys accumulate. Stop the service before maintenance. SIGINT and SIGTERM stop polling and close transports.
+
+## Security and troubleshooting
+
+- Non-loopback HTTP requires a token. Generate a strong random value, protect the token file and use HTTPS outside the host. Even loopback clients share the server's privileges. Keep credentials out of source control and use a dedicated, least-privileged account. A bearer token grants access to all tools and the account's accessible repositories. This is a single-trust-domain service.
+- Treat prompts, URLs, diffs, tool results, state backups and webhook data as sensitive. Command arguments may be visible to other local processes. Keep file roots narrow, separate from secrets and writable only by trusted users. Do not allow untrusted callers to choose a checkout or upload files to arbitrary repositories.
+- For missing executables, verify PATH in the MCP host, configure absolute binary paths and run `engine_status`. An available CLI can still need login or cloud entitlement. For missing Claude signals check `gh auth status`, title matching, PTY support and the provider UI.
+- For HTTP 401 check token precedence and the bearer header. For 403 check the loopback Host and Origin or use an authenticated proxy. For 413 reduce the batch size. If a Git upload fails, check credentials, identity, branch rules and that the remote has a default branch.
+- Read-only CLI probes retry transient failures up to twice. Starts, messages and pushes are never blindly retried. Allow several minutes for client timeouts. After a timeout or lost response, inspect the dashboard and `list_sessions` before resubmitting.
+- To run checks without starting cloud tasks see [CONTRIBUTING.md](CONTRIBUTING.md). See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing.
