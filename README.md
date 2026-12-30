@@ -12,7 +12,8 @@ Claude Code and Codex run the official CLIs under **your server account**. Grok 
 | List | Tracked sessions and picker titles | Live tasks, filter and pagination | `GET /v1/agents` |
 | Status | Inferred from picker activity, GitHub PRs and commits | CLI status and available task metadata | Agent plus latest run, mapped to pending/running/finished/error/cancelled/archived |
 | Message | Queue via `claude -p … --cloud <id>` | Web UI only | Follow-up run, or steer if a run is already active |
-| Slash commands | Queued as messages, execution varies | Unsupported | Unsupported; send a follow-up instead |
+| Slash commands | Queued as messages, execution varies. Bundled or saved workflows such as `/deep-research` use the same path | Unsupported | Unsupported; send a follow-up instead |
+| Ultracode workflows | Optional `ultracode` / `workflow` on start only. Follow-up `workflow: true` is rejected. `/effort ultracode` can be queued; `/workflows` only confirms the queue | Not supported | Not supported |
 | Start attachments | URL or opt-in Git branch | URL or opt-in Git branch | Same URL/Git delivery, plus image URLs or image base64 sent to the API |
 | Follow-up attachments | Same delivery as start | Unsupported, nothing uploaded | Same as start |
 | Diff | Correlated PR links only | Unified diff, optionally by attempt, first 60,000 characters | PR URL and branch from the run git snapshot; no unified diff |
@@ -142,6 +143,8 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 | `engine_status` | `{}` |
 | `select_engine` | `{"simple_task":true,"claude_remaining_pct":8,"codex_available":true}` |
 | `start_session` | `{"engine":"claude","repo":"sample/project","prompt":"Add a regression test","name":"Parser test","label":"bugfix","model":"sonnet","effort":"high"}` |
+| `start_session` | `{"engine":"claude","repo":"sample/project","prompt":"Audit every route","ultracode":true}` |
+| `start_session` | `{"engine":"claude","repo":"sample/project","prompt":"Audit every route","workflow":true}` |
 | `start_session` | `{"engine":"codex","repo":"sample/project","environment_id":"<env>","branch":"main","attempts":1,"prompt":"Review the parser"}` |
 | `start_session` | `{"engine":"grok","repo":"sample/project","branch":"main","prompt":"Add a regression test","auto_create_pr":true,"idempotency_key":"parser-test-1"}` |
 | `list_sessions` | `{"engine":"codex","limit":10,"env_id":"<env>"}` |
@@ -153,9 +156,13 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 | `track_session` | `{"engine":"claude","session_id":"<id>","repo":"sample/project","title":"Parser test","branch":"fix/parser","label":"bugfix"}` |
 | `send_message` | `{"engine":"claude","session_id":"<id>","message":"Also cover empty input"}` |
 | `send_slash_command` | `{"engine":"claude","session_id":"<id>","command":"/compact"}` |
+| `send_slash_command` | `{"engine":"claude","session_id":"<id>","command":"deep-research","args":"What changed in the Node.js permission model?"}` |
+| `get_session` | `{"engine":"claude","session_id":"<id>","workflows":true}` |
 | `get_default_model` | `{}` |
 | `set_default_model` | `{"engine":"claude","model":"sonnet","effort":"medium"}` |
+| `set_default_model` | `{"engine":"claude","model":"sonnet","ultracode":true}` |
 | `set_session_model` | `{"engine":"claude","session_id":"<id>","model":"opus"}` |
+| `set_session_model` | `{"engine":"claude","session_id":"<id>","model":"opus","effort":"ultracode"}` |
 | `respond_approval` | `{"engine":"claude","session_id":"<id>","decision":"deny"}` |
 | `stop_session` | `{"engine":"codex","session_id":"<task>"}` |
 | `archive_session` | `{"engine":"claude","session_id":"<id>"}` |
@@ -173,6 +180,12 @@ Tool responses include JSON as text and structured content. Failures set MCP `is
 ```json
 {"ok":false,"error":{"code":"UNSUPPORTED","message":"Use the provider web UI.","retryable":false,"details":{"session_url":"<url>"}}}
 ```
+
+## Ultracode workflows
+
+Claude Code can run a task as a dynamic workflow: a script that fans work out to background subagents and returns a summary. That uses more tokens and time than a normal turn, and on a subscription it draws down usage limits faster. Leave these options off for routine work.
+
+On Claude `start_session`, `ultracode: true` launches with `--effort ultracode` when the installed CLI accepts that value. Claude Code documents that this also sets effort to `xhigh`. If the CLI rejects the flag, the connector queues `/effort ultracode` as the first follow-up and says so in the response. `workflow: true` prefixes only that start prompt with `ultracode:`. `send_message` with `workflow: true` returns an error: ultracode workflows can't be started on a follow-up message, because follow-ups are queued with `claude -p` and the `ultracode` keyword does not start a workflow through `-p`. Start a new session with `workflow: true` or `ultracode: true` instead. `set_session_model` with `effort: "ultracode"` queues `/effort ultracode` through the same `-p --cloud` path. Local `claude -p "/effort ultracode"` does turn ultracode on, but a cloud follow-up only confirms delivery, so check `session_url` rather than treating the queue result as applied. `set_default_model` keeps a separate `ultracode` boolean, independent of effort and off by default. Passing `effort: "ultracode"` on the default turns that boolean on and leaves the stored effort unchanged. `send_slash_command` can queue a bundled or saved workflow such as `deep-research`. `get_session` with `workflows: true` only confirms that `/workflows` was queued. The official CLI does not return workflow progress text; open `session_url` to inspect runs. Codex and Grok Build return `not supported on this engine` for these options.
 
 ## Attachments
 

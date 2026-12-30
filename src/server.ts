@@ -10,6 +10,7 @@ const engine = z.enum(["claude", "codex", "grok"]);
 const text = z.string().trim().min(1).max(500).regex(/^[^-\x00-\x1f][^\x00-\x1f]*$/);
 const prompt = z.string().trim().min(1).max(24000).regex(/^[^\0]+$/);
 const effort = z.enum(["low", "medium", "high", "xhigh", "max"]).optional();
+const effortOrUltracode = z.enum(["low", "medium", "high", "xhigh", "max", "ultracode"]).optional();
 const repo = text.optional().describe("GitHub owner/name. Defaults to DEFAULT_REPO.");
 const target = { engine, session_id: z.string().min(1).max(500) };
 const metadata = { repo, branch: text.optional(), label: text.optional() };
@@ -72,6 +73,7 @@ export function createServer(engines: Engines) {
     include_conversation: bool, conversation_limit: z.number().int().min(1).max(100).optional(),
     include_artifacts: bool, artifact_path: text.optional(),
     wait_ms: z.number().int().min(0).max(120000).optional(),
+    workflows: bool.describe("Claude only. Queue /workflows and return what the CLI exposes."),
   }, args => {
     if (!args.session_id && !args.session_ids?.length) {
       throw new ConnectorError("INVALID_ARGUMENT", "Pass session_id or session_ids.");
@@ -85,9 +87,12 @@ export function createServer(engines: Engines) {
     repo_dir: text.optional(), working_dir: text.optional(), allow_local_upload: bool,
     auto_create_pr: bool.describe("Grok Build only. Ask the API to open a pull request when the run completes."),
     idempotency_key: text.optional().describe("Retry-safe start key. A repeated start with the same key returns the original session."),
+    ultracode: bool.describe("Claude only. Launch with --effort ultracode when the CLI accepts it."),
+    workflow: bool.describe("Claude only. Prefix this prompt with the ultracode: keyword."),
   }, args => engines.startSession(args));
   tool("send_message", "Queue a Claude follow-up. Codex Cloud follow-ups require the web UI.", {
     ...target, message: prompt, attachments, repo,
+    workflow: bool.describe("Rejected on follow-ups. Claude Code does not start a workflow from the ultracode keyword when a message is queued with -p."),
   }, args => engines.sendMessage(args));
   tool("send_slash_command", "Queue a Claude slash command as a follow-up. Execution depends on cloud support.", {
     ...target, command: text, args: z.string().max(4000).optional(),
@@ -111,12 +116,13 @@ export function createServer(engines: Engines) {
     grok_available: bool, grok_exhausted: bool, grok_remaining_pct: pct, simple_task: bool,
   }, args => selectEngine(args));
   tool("set_default_model", "Save defaults for future starts. Codex Cloud may ignore CLI config.", {
-    engine, model: text, effort,
+    engine, model: text, effort: effortOrUltracode,
+    ultracode: bool.describe("Claude only. Default ultracode for new sessions. Independent of effort and off unless set."),
   }, args => engines.setDefaultModel(args));
   tool("get_default_model", "Read model, effort and Claude permission mode defaults and suggestions.", { engine: engine.optional() },
     args => engines.getDefaultModels(args.engine));
   tool("set_session_model", "Queue /model and optional /effort for a tracked Claude session.", {
-    ...target, model: text, effort,
+    ...target, model: text, effort: effortOrUltracode,
   }, args => engines.setSessionModel(args));
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));

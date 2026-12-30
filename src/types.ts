@@ -23,6 +23,7 @@ export interface TrackedSession {
   notes?: string;
   model?: string;
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  ultracode?: boolean;
   model_change_status?: "launch_requested" | "queued";
   model_updated_at?: string;
 }
@@ -51,7 +52,7 @@ export const CAPABILITY_MATRICES: Record<CloudEngine, EngineCapabilityMatrix> = 
     capabilities: {
       start: {
         status: "SUPPORTED",
-        detail: "claude --cloud <prompt> (with --model, --effort, --permission-mode, --environment, --name) from a git repo pointing at GitHub",
+        detail: "claude --cloud <prompt> (with --model, --effort, --permission-mode, --environment, --name) from a git repo pointing at GitHub. Optional ultracode uses --effort ultracode when the CLI accepts it.",
       },
       list: {
         status: "PARTIAL",
@@ -71,7 +72,7 @@ export const CAPABILITY_MATRICES: Record<CloudEngine, EngineCapabilityMatrix> = 
       },
       slash_commands: {
         status: "PARTIAL",
-        detail: "Queued via claude -p '/<cmd> <args>' --cloud <session_id>; cloud-supported slash commands work, local TUI-only commands do not",
+        detail: "Queued via claude -p '/<cmd> <args>' --cloud <session_id>; cloud-supported slash commands and bundled or saved workflows such as /deep-research work, local TUI-only commands do not",
       },
       approvals: {
         status: "UNSUPPORTED",
