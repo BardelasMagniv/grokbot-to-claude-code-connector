@@ -10,7 +10,7 @@ npm run build
 node scripts/smoke.mjs
 ```
 
-Tests use Node's test runner and mock child processes and webhook delivery.
+Tests use Node's test runner and mock child processes, the Grok Build HTTP API and webhook delivery.
 The smoke check binds loopback port 3917, initializes both transports, lists
 tools, checks a validation error and removes its disposable state. It may run
 CLI version probes. No cloud credentials are needed.

@@ -15,6 +15,18 @@ function mapCodexStatusToEvent(status: string): WebhookEventType | null {
   return null;
 }
 
+function mapGrokStatusToEvent(status: string): WebhookEventType | null {
+  switch (status) {
+    case "finished":
+      return "finished";
+    case "error":
+    case "cancelled":
+      return "error";
+    default:
+      return null;
+  }
+}
+
 function mapClaudeStatusToEvent(status: string): WebhookEventType | null {
   switch (status) {
     case "finished":
@@ -118,6 +130,27 @@ export class Poller {
           });
         }
         if (tracked.last_seen_status !== live.status) this.store.upsertSession({ ...tracked, last_seen_status: live.status });
+      }
+    }
+    const grokSessions = this.store.listSessions("grok")
+      .filter(s => !["finished", "error", "cancelled", "archived"].includes(s.last_seen_status.toLowerCase()));
+    for (const session of grokSessions) {
+      if (this.stopped) break;
+      try {
+        const live = await this.engines.getSession({ engine: "grok", session_id: session.id });
+        const status = String(live.status ?? "unknown");
+        const tracked = this.store.getSession(session.id)!;
+        const event = mapGrokStatusToEvent(status);
+        if (event) this.webhook.enqueue({
+          engine: "grok", session_id: session.id, event,
+          summary: "Grok Build session " + session.id + " is " + status + ".",
+          label: tracked.label, session_url: String(live.session_url ?? tracked.session_url),
+          timestamp: new Date().toISOString(),
+          dedupe_key: ["grok", session.id, event, status, String(live.run_id ?? "")].join(":"),
+        });
+        if (tracked.last_seen_status !== status) this.store.upsertSession({ ...tracked, last_seen_status: status });
+      } catch {
+        console.error("Grok Build polling failed for " + session.id + ". Check CURSOR_API_KEY and API access.");
       }
     }
     if (!this.stopped && this.store.listSessions().length) this.store.setLastPollAt(new Date().toISOString());

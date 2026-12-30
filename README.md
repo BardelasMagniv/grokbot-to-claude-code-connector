@@ -1,33 +1,33 @@
 # grokbot-to-claude-code-connector
 
-An Apache-2.0 MCP server for starting and monitoring Claude Code cloud sessions and OpenAI Codex Cloud tasks. Queue follow-ups for Claude, inspect Codex diffs, attach files and receive signed status events. Any MCP host can use the same 14 tools over stdio or stateless Streamable HTTP.
+An Apache-2.0 MCP server for starting and monitoring Claude Code cloud sessions, OpenAI Codex Cloud tasks and Grok Build cloud agents. Queue follow-ups, inspect status, attach files and receive signed status events. Any MCP host can use the same 14 tools over stdio or stateless Streamable HTTP.
 
-The connector runs the official CLIs under **your server account**. Work runs in the provider's cloud. Access, usage charges, repository permissions and feature availability follow that account. No separate model API key is required by the connector.
+Claude Code and Codex run the official CLIs under **your server account**. Grok Build uses the Cloud Agents API with `CURSOR_API_KEY`. Work runs in the provider's cloud. Access, usage charges, repository permissions and feature availability follow that account. Claude and Codex need no separate model API key. Grok Build stays disabled until the API key is set.
 
 ## Capabilities
 
-| Operation | Claude Code cloud | Codex Cloud |
-| --- | --- | --- |
-| Start | `claude --cloud` in a Linux PTY | `codex cloud exec --env` |
-| List | Tracked sessions and picker titles | Live tasks, filter and pagination |
-| Status | Inferred from picker activity, GitHub PRs and commits | CLI status and available task metadata |
-| Message | Queue via `claude -p … --cloud <id>` | Web UI only |
-| Slash commands | Queued as messages, execution varies | Unsupported |
-| Start attachments | URL or opt-in Git branch | URL or opt-in Git branch |
-| Follow-up attachments | Same delivery as start | Unsupported, nothing uploaded |
-| Diff | Correlated PR links only | Unified diff, optionally by attempt, first 60,000 characters |
-| Model and effort | Launch flags, queued changes for tracked sessions | Launch config hints may be ignored, no mid-task CLI change |
-| Branch and base SHA | Prompt hints, no checkout guarantee | Branch flag, base SHA hint |
-| Stop, archive, approvals | Web UI | Web UI where available |
-| Full conversation | Web UI | Web UI |
-| Remaining quota | Caller supplies estimates | Caller supplies estimates |
+| Operation | Claude Code cloud | Codex Cloud | Grok Build |
+| --- | --- | --- | --- |
+| Start | `claude --cloud` in a Linux PTY | `codex cloud exec --env` | `POST /v1/agents` with repo, ref, model, prompt, optional images and `autoCreatePR` |
+| List | Tracked sessions and picker titles | Live tasks, filter and pagination | `GET /v1/agents` |
+| Status | Inferred from picker activity, GitHub PRs and commits | CLI status and available task metadata | Agent plus latest run, mapped to pending/running/finished/error/cancelled/archived |
+| Message | Queue via `claude -p … --cloud <id>` | Web UI only | Follow-up run, or steer if a run is already active |
+| Slash commands | Queued as messages, execution varies | Unsupported | Unsupported; send a follow-up instead |
+| Start attachments | URL or opt-in Git branch | URL or opt-in Git branch | Same URL/Git delivery, plus image URLs or image base64 sent to the API |
+| Follow-up attachments | Same delivery as start | Unsupported, nothing uploaded | Same as start |
+| Diff | Correlated PR links only | Unified diff, optionally by attempt, first 60,000 characters | PR URL and branch from the run git snapshot; no unified diff |
+| Model and effort | Launch flags, queued changes for tracked sessions | Launch config hints may be ignored, no mid-task CLI change | Model on start from `GET /v1/models`; no mid-session model change |
+| Branch and base SHA | Prompt hints, no checkout guarantee | Branch flag, base SHA hint | `startingRef` from `branch` or `base_sha` |
+| Stop, archive, approvals | Web UI | Web UI where available | Cancel run, archive, or permanent delete. No approval endpoint |
+| Full conversation | Web UI | Web UI | Last N messages from the conversation API, with run replies as fallback |
+| Remaining quota | Caller supplies estimates | Caller supplies estimates | `GET /v1/me` identifies the key; remaining plan quota is not exposed |
 
 CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands and terminal screens can change. A queued message confirms submission only. Claude's local background process controls do not cancel cloud sessions.
 
 ## Setup from source
 
 1. Use a Linux host with [Node.js](https://nodejs.org/en/download) 22.12+ and npm. Install Git, Bash and util-linux (`/usr/bin/script`) from your system packages. The PTY implementation targets Linux. On other platforms use a Linux host or VM and connect over HTTP.
-2. Install the engines you want using the [Claude Code installer](https://code.claude.com/docs/en/setup) and [Codex CLI installer](https://developers.openai.com/codex/cli/). Run the following as the account that will run the server. Skip the lines for unused engines.
+2. Install the engines you want using the [Claude Code installer](https://code.claude.com/docs/en/setup) and [Codex CLI installer](https://developers.openai.com/codex/cli/). For Grok Build, create a Cloud Agents API key and set `CURSOR_API_KEY`. Run the following as the account that will run the server. Skip the lines for unused engines.
 
    ```sh
    node --version
@@ -41,7 +41,7 @@ CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands 
    codex cloud list --json --limit 1
    ```
 
-3. Connect the target GitHub repository to your provider. Enable [Claude Code on the web](https://claude.ai/code) or create a [Codex Cloud environment](https://developers.openai.com/codex/cloud/environments/) for the repository and note its ID. Confirm your account still has access to the CLI cloud workflow. For Claude PR/commit signals install the [GitHub CLI](https://cli.github.com/) and run `gh auth login`. Git delivery also requires a working Git author identity and HTTPS push credentials, for example via `gh auth setup-git`.
+3. Connect the target GitHub repository to your provider. Enable [Claude Code on the web](https://claude.ai/code), create a [Codex Cloud environment](https://developers.openai.com/codex/cloud/environments/) for the repository and note its ID, or connect the repository in Grok Build so the Cloud Agents API can clone it. Confirm your account still has access to the CLI cloud workflow. For Claude PR/commit signals install the [GitHub CLI](https://cli.github.com/) and run `gh auth login`. Git delivery also requires a working Git author identity and HTTPS push credentials, for example via `gh auth setup-git`.
 4. From this checkout, install dependencies and compile.
 
    ```sh
@@ -50,7 +50,7 @@ CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands 
    cp .env.example .env
    ```
 
-5. Edit `.env`. Set `DEFAULT_REPO` to your GitHub owner/name or pass `repo` with each start or registration. For Codex also set `CODEX_DEFAULT_ENV_ID` or supply `environment_id`. **Verify that the environment points at that repository.** The environment determines where Codex runs. The connector uses the repository argument for tracking and file delivery.
+5. Edit `.env`. Set `DEFAULT_REPO` to your GitHub owner/name or pass `repo` with each start or registration. For Codex also set `CODEX_DEFAULT_ENV_ID` or supply `environment_id`. **Verify that the environment points at that repository.** The environment determines where Codex runs. The connector uses the repository argument for tracking and file delivery. For Grok Build set `CURSOR_API_KEY`. Leave it empty to keep that engine disabled.
 6. Choose one transport per process.
 
    ```sh
@@ -111,6 +111,8 @@ Use the host's custom MCP settings. Select stdio with the command and arguments 
 | `DEFAULT_REPO` | unset | GitHub owner/name or HTTPS GitHub repository URL |
 | `CODEX_DEFAULT_ENV_ID` | unset | Codex Cloud environment for starts |
 | `CLAUDE_BIN`, `CODEX_BIN`, `GH_BIN` | `claude`, `codex`, `gh` | Executable names on PATH or absolute paths, without arguments |
+| `CURSOR_API_KEY` | unset | Grok Build Cloud Agents API key. Empty disables the engine. |
+| `CURSOR_API_BASE` | `https://api.cursor.com` | Optional API origin override for tests or proxies |
 | `CLAUDE_PERMISSION_MODE` | `auto` | Default permission mode for new Claude Code cloud sessions: `auto`, `acceptEdits`, `default`, `dontAsk`, `plan`. An unsupported value prevents startup. Restart the connector after changing it. |
 | `CODEX_HOME` | `~/.codex` | Codex's own home, used to look up model suggestions |
 | `MCP_HOST`, `MCP_PORT` | `127.0.0.1`, `3917` | HTTP bind address and port |
@@ -118,10 +120,10 @@ Use the host's custom MCP settings. Select stdio with the command and arguments 
 | `MCP_TOKEN_FILE` | unset | File containing a plain token, read and trimmed on startup |
 | `POLL_INTERVAL_MS` | `180000` | Delay after a poll, 0 disables polling |
 | `CLAUDE_IDLE_ATTENTION_MIN` | `10` | Idle minutes before inferring attention may be needed |
-| `ENGINE_ORDER` | `claude,codex` | Both engines in preferred order |
+| `ENGINE_ORDER` | `claude,codex` | Two or three engines in preferred order. Add `grok` to include Grok Build. |
 | `ENGINE_FALLBACK` | `unavailable,exhausted,quota_low` | Comma-separated reasons to skip an engine. Empty disables skipping. |
 | `QUOTA_LOW_PCT` | `10` | Inclusive low-quota threshold, integer 0–100 |
-| `SIMPLE_TASK_ENGINE` | unset | Put `claude` or `codex` first for `simple_task: true` |
+| `SIMPLE_TASK_ENGINE` | unset | Put `claude`, `codex` or `grok` first for `simple_task: true` |
 | `ATTACHMENT_MODE` | `url` | `off`, `url`, or `git` (URLs plus binary publication) |
 | `MAX_ATTACHMENT_MB` | `10` | Combined binary budget in MiB, integer 1–100 |
 | `ATTACHMENT_ALLOWED_DIRS` | empty | Colon-separated absolute roots for local files. Empty denies local paths. |
@@ -141,8 +143,13 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 | `select_engine` | `{"simple_task":true,"claude_remaining_pct":8,"codex_available":true}` |
 | `start_session` | `{"engine":"claude","repo":"sample/project","prompt":"Add a regression test","name":"Parser test","label":"bugfix","model":"sonnet","effort":"high"}` |
 | `start_session` | `{"engine":"codex","repo":"sample/project","environment_id":"<env>","branch":"main","attempts":1,"prompt":"Review the parser"}` |
+| `start_session` | `{"engine":"grok","repo":"sample/project","branch":"main","prompt":"Add a regression test","auto_create_pr":true,"idempotency_key":"parser-test-1"}` |
 | `list_sessions` | `{"engine":"codex","limit":10,"env_id":"<env>"}` |
+| `list_sessions` | `{"engine":"all","label":"bugfix","status":"running","compact":true}` |
 | `get_session` | `{"engine":"codex","session_id":"<task>","include_diff":true,"attempt":1}` |
+| `get_session` | `{"engine":"grok","session_id":"<agent>","include_conversation":true,"conversation_limit":10,"include_artifacts":true}` |
+| `get_session` | `{"engine":"grok","session_ids":["<agent>","<agent2>"]}` |
+| `get_session` | `{"engine":"grok","session_id":"<agent>","wait_ms":60000}` |
 | `track_session` | `{"engine":"claude","session_id":"<id>","repo":"sample/project","title":"Parser test","branch":"fix/parser","label":"bugfix"}` |
 | `send_message` | `{"engine":"claude","session_id":"<id>","message":"Also cover empty input"}` |
 | `send_slash_command` | `{"engine":"claude","session_id":"<id>","command":"/compact"}` |
@@ -153,7 +160,11 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 | `stop_session` | `{"engine":"codex","session_id":"<task>"}` |
 | `archive_session` | `{"engine":"claude","session_id":"<id>"}` |
 
-`list_sessions` defaults to both engines. Pass the returned Codex `cursor` to fetch another page. Claude picker rows lack IDs. Use `track_session` with the ID and exact title to enable monitoring. An untracked Claude lookup needs `repo` or a default. Picker titles can collide. A recent PR or commit can suggest completion even when work continues. Verify important decisions in the provider UI.
+`list_sessions` defaults to every configured engine. Grok Build is listed when `CURSOR_API_KEY` is set; otherwise the `grok` block reports that the engine is disabled. Pass the returned Codex or Grok `cursor` to fetch another page. Optional `label`, `status` and `compact` filter or shorten the rows. Claude picker rows lack IDs. Use `track_session` with the ID and exact title to enable monitoring. An untracked Claude lookup needs `repo` or a default. Picker titles can collide. A recent PR or commit can suggest completion even when work continues. Verify important decisions in the provider UI.
+
+`get_session` still accepts the original arguments. Optional `session_ids` returns a batch. `wait_ms` polls until the session finishes, needs input, or the timeout elapses, then returns a compact summary. `include_conversation` and `include_artifacts` add transcript or artifact data when the engine exposes it. Claude and Codex report those extras as unsupported instead of inventing a transcript.
+
+`start_session` accepts optional `idempotency_key`. A retry with the same key returns the original session instead of launching another. `auto_create_pr` applies to Grok Build only.
 
 Claude starts normally use an empty Git stub with the configured GitHub remote. Optional `working_dir` (alias `repo_dir`) selects an allowed checkout. Setting `allow_local_upload: true` with that checkout permits automated trust and repository upload prompts. Review the entire checkout before enabling this. `environment_id` can select a Claude self-hosted environment. `permission_mode` optionally overrides the Claude permission mode for one session. If omitted, the connector uses `CLAUDE_PERMISSION_MODE`, which defaults to `auto`. In auto mode, Claude Code runs actions after a background classifier checks them; this differs from bypassing permissions. `get_default_model` and `engine_status` show the configured Claude default. Codex sessions are unaffected. Both engines accept `base_sha` as context. New sessions use CLI model defaults until configured. Omitting effort on a default update preserves its previous value.
 
@@ -231,7 +242,7 @@ Use **one running process per state directory**. Use HTTP for multiple simultane
 
 - Non-loopback HTTP requires a token. Generate a strong random value, protect the token file and use HTTPS outside the host. Even loopback clients share the server's privileges. Keep credentials out of source control and use a dedicated, least-privileged account. A bearer token grants access to all tools and the account's accessible repositories. This is a single-trust-domain service.
 - Treat prompts, URLs, diffs, tool results, state backups and webhook data as sensitive. Command arguments may be visible to other local processes. Keep file roots narrow, separate from secrets and writable only by trusted users. Do not allow untrusted callers to choose a checkout or upload files to arbitrary repositories.
-- For missing executables, verify PATH in the MCP host, configure absolute binary paths and run `engine_status`. An available CLI can still need login or cloud entitlement. For missing Claude signals check `gh auth status`, title matching, PTY support and the provider UI.
+- For missing executables, verify PATH in the MCP host, configure absolute binary paths and run `engine_status`. An available CLI can still need login or cloud entitlement. For missing Claude signals check `gh auth status`, title matching, PTY support and the provider UI. If Grok Build calls fail, check `CURSOR_API_KEY`, repository access and rate limits. `AUTH_FAILED`, `RATE_LIMITED` and `REPO_INACCESSIBLE` name the next step.
 - For HTTP 401 check token precedence and the bearer header. For 403 check the loopback Host and Origin or use an authenticated proxy. For 413 reduce the batch size. If a Git upload fails, check credentials, identity, branch rules and that the remote has a default branch.
 - Read-only CLI probes retry transient failures up to twice. Starts, messages and pushes are never blindly retried. Allow several minutes for client timeouts. After a timeout or lost response, inspect the dashboard and `list_sessions` before resubmitting.
 - To run checks without starting cloud tasks see [CONTRIBUTING.md](CONTRIBUTING.md). See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing.

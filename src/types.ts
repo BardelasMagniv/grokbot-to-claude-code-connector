@@ -1,4 +1,4 @@
-export type CloudEngine = "claude" | "codex";
+export type CloudEngine = "claude" | "codex" | "grok";
 export type WebhookEventType =
   | "question"
   | "approval"
@@ -134,6 +134,52 @@ export const CAPABILITY_MATRICES: Record<CloudEngine, EngineCapabilityMatrix> = 
       quota: {
         status: "UNSUPPORTED",
         detail: "codex login status confirms auth state only; no CLI quota/usage endpoint",
+      },
+    },
+  },
+  grok: {
+    engine: "grok",
+    runs_in_cloud: true,
+    capabilities: {
+      start: {
+        status: "SUPPORTED",
+        detail: "POST /v1/agents with repository, starting ref, model, prompt, optional images and autoCreatePR. Requires CURSOR_API_KEY.",
+      },
+      list: {
+        status: "SUPPORTED",
+        detail: "GET /v1/agents with limit and cursor. List rows are identity fields; get_session loads the full record.",
+      },
+      status: {
+        status: "SUPPORTED",
+        detail: "GET /v1/agents/{id} plus GET /v1/agents/{id}/runs/{latestRunId}. Run status is mapped onto the connector vocabulary.",
+      },
+      read_output: {
+        status: "SUPPORTED",
+        detail: "Last N conversation messages via GET /v0/agents/{id}/conversation, with run result text as fallback. Artifacts via GET /v1/agents/{id}/artifacts.",
+      },
+      steer_chat: {
+        status: "SUPPORTED",
+        detail: "POST /v1/agents/{id}/runs. If a run is active, the connector retries once with delivery steer.",
+      },
+      slash_commands: {
+        status: "UNSUPPORTED",
+        detail: "The Cloud Agents API has no slash-command endpoint. Send a follow-up message instead.",
+      },
+      approvals: {
+        status: "UNSUPPORTED",
+        detail: "Cloud agents run without a connector approval endpoint. Open the session URL to inspect the run.",
+      },
+      stop: {
+        status: "SUPPORTED",
+        detail: "POST /v1/agents/{id}/runs/{runId}/cancel stops the active run. Archive or delete separately.",
+      },
+      diff_pr: {
+        status: "PARTIAL",
+        detail: "PR URL and branch come from the latest run git snapshot. Unified diffs are not exposed by the API.",
+      },
+      quota: {
+        status: "PARTIAL",
+        detail: "GET /v1/me reports API key identity. GET /v1/agents/{id}/usage reports token counts. Remaining plan quota is not exposed.",
       },
     },
   },

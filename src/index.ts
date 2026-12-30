@@ -42,7 +42,7 @@ function availability() {
   if (!cached || cached.until <= Date.now()) {
     const check = async (bin: string) => (await runCli(bin, ["--version"], { timeoutMs: 3000, readOnly: true })).exitCode === 0;
     cached = { until: Date.now() + 30000, value: Promise.all([check(claudeBin), check(codexBin)])
-      .then(([claude, codex]) => ({ claude, codex })) };
+      .then(([claude, codex]) => ({ claude, codex, grok: Boolean((process.env.CURSOR_API_KEY || "").trim()) })) };
   }
   return cached.value;
 }

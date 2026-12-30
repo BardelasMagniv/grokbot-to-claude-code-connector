@@ -44,10 +44,14 @@ export class ModelDefaultsStore {
       model: z.string().nullable(),
       effort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullable(),
     });
-    const schema = z.object({ claude: setting, codex: setting });
+    const schema = z.object({
+      claude: setting, codex: setting,
+      grok: setting.optional().default({ model: null, effort: null }),
+    });
     return load(this.filePath, data => schema.parse(data), {
       claude: { model: null, effort: null },
       codex: { model: null, effort: null },
+      grok: { model: null, effort: null },
     });
   }
 
@@ -65,6 +69,9 @@ export class ModelDefaultsStore {
 export function knownModels(engine: CloudEngine): string[] {
   if (engine === "claude") {
     return ["claude-opus-4-6", "default", "best", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]", "opusplan"];
+  }
+  if (engine === "grok") {
+    return [];
   }
   try {
     const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");

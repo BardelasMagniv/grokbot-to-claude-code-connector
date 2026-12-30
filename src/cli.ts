@@ -11,7 +11,7 @@ export interface CliResult {
 export function childEnv() {
   const env = { ...process.env };
   for (const key of ["WEBHOOK_SECRET", "WEBHOOK_URL", "MCP_AUTH_TOKEN", "MCP_TOKEN_FILE",
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[key];
+    "CURSOR_API_KEY", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) delete env[key];
   return { ...env, NO_COLOR: "1", FORCE_COLOR: "0", GIT_TERMINAL_PROMPT: "0" };
 }
 
