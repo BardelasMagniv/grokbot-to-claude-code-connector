@@ -13,7 +13,7 @@ import {
   type TrackedSession,
 } from "./types.ts";
 import type { WebhookNotifier } from "./webhook.ts";
-import { CODEX_MODEL_NOTE, knownModels, validateModel, type Effort } from "./models.ts";
+import { CODEX_MODEL_NOTE, knownModels, validateModel, type Effort, type EffortInput } from "./models.ts";
 import {
   extractGrokSessionId,
   grokAgentIdFromKey,
@@ -64,6 +64,21 @@ function sessionUrlFor(engine: CloudEngine, id: string): string {
       return exhaustive;
     }
   }
+}
+
+function unsupportedOnEngine(engine: CloudEngine, option: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ok: false,
+    supported: false,
+    engine,
+    reason: option + " is not supported on this engine.",
+    ...extra,
+  };
+}
+
+function withWorkflowKeyword(text: string, workflow?: boolean): string {
+  if (workflow !== true) return text;
+  return /^ultracode\b/i.test(text.trimStart()) ? text : "ultracode: " + text;
 }
 
 function compactLine(row: Record<string, unknown>): string {
@@ -309,8 +324,18 @@ export class Engines {
     include_artifacts?: boolean;
     artifact_path?: string;
     wait_ms?: number;
+    workflows?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (input.workflows === true && input.engine !== "claude") {
+      return unsupportedOnEngine(input.engine, "workflows", {
+        session_id: input.session_id ?? input.session_ids?.[0],
+        session_url: input.session_id ? sessionUrlFor(input.engine, input.session_id) : undefined,
+      });
+    }
     if (input.session_ids?.length) {
+      if (input.workflows === true) {
+        throw new ConnectorError("INVALID_ARGUMENT", "workflows applies to one session_id.");
+      }
       const sessions = [];
       for (const session_id of input.session_ids) {
         sessions.push(await this.getSession({ ...input, session_id, session_ids: undefined, wait_ms: undefined }));
@@ -318,7 +343,11 @@ export class Engines {
       return { engine: input.engine, sessions, count: sessions.length };
     }
     if (!input.session_id) throw new ConnectorError("INVALID_ARGUMENT", "Pass session_id or session_ids.");
-    if (input.wait_ms && input.wait_ms > 0) return this.waitForSession({ ...input, session_id: input.session_id });
+    if (input.wait_ms && input.wait_ms > 0) {
+      const waited = await this.waitForSession({ ...input, session_id: input.session_id });
+      if (input.workflows === true) waited.workflows = await this.queueClaudeWorkflows(input.session_id);
+      return waited;
+    }
 
     const tracked = this.store.getSession(input.session_id);
 
@@ -376,6 +405,7 @@ export class Engines {
           items: [],
           note: "Claude Code cloud artifacts are not exposed by the official CLI.",
         } : undefined,
+        workflows: input.workflows === true ? await this.queueClaudeWorkflows(id) : undefined,
       };
     }
 
@@ -447,6 +477,8 @@ export class Engines {
     allow_local_upload?: boolean;
     auto_create_pr?: boolean;
     idempotency_key?: string;
+    ultracode?: boolean;
+    workflow?: boolean;
   }): Promise<Record<string, unknown>> {
     if (input.idempotency_key) {
       const prior = this.store.getStart(input.idempotency_key);
@@ -463,6 +495,9 @@ export class Engines {
       }
     }
     const repo = repository(input.repo);
+    if (input.engine !== "claude" && (input.ultracode === true || input.workflow === true)) {
+      return unsupportedOnEngine(input.engine, "Ultracode workflows");
+    }
     if (input.engine === "grok") return this.startGrokSession(input, repo);
     const envId = input.environment_id || process.env.CODEX_DEFAULT_ENV_ID;
     const claude = input.engine === "claude";
@@ -478,6 +513,8 @@ export class Engines {
       const defaults = this.store.modelDefaults.get()[input.engine];
       const model = input.model || defaults.model || undefined;
       const effort = input.effort || defaults.effort || undefined;
+      const wantUltracode = claude && (input.ultracode === true || (input.ultracode !== false && defaults.ultracode === true));
+      const ultracodeFlag = wantUltracode ? await this.claudeAcceptsEffortUltracode() : false;
       const requested = input.working_dir || input.repo_dir;
       let cwd: string | undefined;
       if (claude) {
@@ -488,11 +525,15 @@ export class Engines {
       }
       delivered = await prepareAttachments(input.attachments, repo);
       const context = [claude && "Target repo: " + repo, claude && input.branch && "Branch: " + input.branch, input.base_sha && "Base SHA: " + input.base_sha].filter(Boolean);
-      const prompt = (context.length ? "[" + context.join(", ") + "]\n\n" : "") + input.prompt + delivered.note;
+      const prompt = withWorkflowKeyword(
+        (context.length ? "[" + context.join(", ") + "]\n\n" : "") + input.prompt + delivered.note,
+        claude && input.workflow === true,
+      );
       const args = claude ? ["--cloud", prompt] : ["cloud", "exec", "--env", envId!];
       if (claude) {
         if (model) args.push("--model", model);
-        if (effort) args.push("--effort", effort);
+        if (ultracodeFlag) args.push("--effort", "ultracode");
+        else if (effort) args.push("--effort", effort);
         args.push("--permission-mode", input.permission_mode ?? claudePermissionMode);
         if (input.environment_id) args.push("--environment", input.environment_id);
         if (input.name) args.push("--name", input.name);
@@ -514,17 +555,28 @@ export class Engines {
       confirmedId = id;
       const now = new Date().toISOString();
       const tracked = this.store.upsertSession({
-        id, engine: input.engine, repo, model, effort, model_change_status: "launch_requested",
+        id, engine: input.engine, repo, model, effort: ultracodeFlag ? "xhigh" : effort,
+        ultracode: wantUltracode || undefined,
+        model_change_status: "launch_requested",
         branch: input.branch, base_sha: input.base_sha, label: input.label,
         session_url: claude ? claudeSessionUrl(id) : codexTaskUrl(id),
         title: input.name || input.prompt.slice(0, 120),
         last_seen_status: claude ? "started" : "pending", created_at: now, updated_at: now,
       });
       if (input.idempotency_key) this.store.rememberStart(input.idempotency_key, input.engine, id);
+      const ultracode = wantUltracode
+        ? await this.finishClaudeUltracodeStart(id, ultracodeFlag)
+        : undefined;
       return {
         ok: true, engine: input.engine, runs_in_cloud: true, session_id: id,
-        session_url: tracked.session_url, tracked, attachments: delivered.results,
+        session_url: tracked.session_url, tracked: this.store.getSession(id) ?? tracked, attachments: delivered.results,
         ...(!claude && (model || effort) ? { note: CODEX_MODEL_NOTE } : {}),
+        ...(input.workflow === true ? {
+          workflow: true,
+          prompt_prefix: "ultracode:",
+          workflow_note: "Prefixed this start prompt with the ultracode: keyword. The keyword opts this task into a dynamic workflow when the cloud session treats the launch prompt as user input.",
+        } : {}),
+        ...(ultracode ? { ultracode } : {}),
       };
     } catch (error) {
       if (!delivered) throw error;
@@ -562,8 +614,16 @@ export class Engines {
     };
   }
 
-  setDefaultModel(input: { engine: CloudEngine; model: string; effort?: Effort }): Record<string, unknown> {
-    this.store.modelDefaults.set(input.engine, input.model, input.effort);
+  setDefaultModel(input: { engine: CloudEngine; model: string; effort?: EffortInput; ultracode?: boolean }): Record<string, unknown> {
+    if (input.engine !== "claude" && (input.ultracode === true || input.effort === "ultracode")) {
+      return unsupportedOnEngine(input.engine, "Ultracode");
+    }
+    if (input.effort === "ultracode" && input.ultracode === false) {
+      throw new ConnectorError("INVALID_ARGUMENT", "effort ultracode cannot be combined with ultracode false.");
+    }
+    const ultracode = input.ultracode ?? (input.effort === "ultracode" ? true : undefined);
+    const effort = input.effort === "ultracode" ? undefined : input.effort;
+    this.store.modelDefaults.set(input.engine, input.model, effort, ultracode);
     return {
       ...this.getDefaultModels(input.engine),
       applies_to: "new sessions started without an explicit model or effort",
@@ -574,10 +634,18 @@ export class Engines {
     engine: CloudEngine;
     session_id: string;
     model: string;
-    effort?: Effort;
+    effort?: EffortInput;
   }): Promise<Record<string, unknown>> {
     const model = validateModel(input.model);
     if (input.engine === "codex") {
+      if (input.effort === "ultracode") {
+        return unsupportedOnEngine("codex", "Ultracode", {
+          session_id: input.session_id,
+          session_url: this.store.getSession(input.session_id)?.session_url ?? codexTaskUrl(input.session_id),
+          requested_model: model,
+          requested_effort: input.effort,
+        });
+      }
       const tracked = this.store.getSession(input.session_id);
       return {
         ok: false,
@@ -591,6 +659,14 @@ export class Engines {
       };
     }
     if (input.engine === "grok") {
+      if (input.effort === "ultracode") {
+        return unsupportedOnEngine("grok", "Ultracode", {
+          session_id: input.session_id,
+          session_url: grokSessionUrl(input.session_id),
+          requested_model: model,
+          requested_effort: input.effort,
+        });
+      }
       return {
         ok: false,
         supported: false,
@@ -661,7 +737,7 @@ export class Engines {
     };
   }
 
-  private async applyClaudeSessionModel(id: string, model: string, effort?: Effort): Promise<Record<string, unknown>> {
+  private async applyClaudeSessionModel(id: string, model: string, effort?: EffortInput): Promise<Record<string, unknown>> {
     const url = this.store.getSession(id)?.session_url ?? claudeSessionUrl(id);
     const modelCommand = "/model " + model;
     const modelResult = await this.queueClaudeModelCommand(id, modelCommand);
@@ -707,7 +783,8 @@ export class Engines {
         };
       }
       commands.push(effortCommand);
-      tracked = record({ effort });
+      if (effort === "ultracode") tracked = record({ ultracode: true });
+      else tracked = record({ effort });
     }
 
     return {
@@ -723,13 +800,63 @@ export class Engines {
     };
   }
 
+  private async claudeAcceptsEffortUltracode(): Promise<boolean> {
+    const res = await runCli(CLAUDE_BIN, ["--effort", "ultracode", "--help"], { timeoutMs: 10_000, readOnly: true });
+    const text = res.stdout + "\n" + res.stderr;
+    return res.exitCode === 0 && !/Unknown --effort value ['"]ultracode['"]/i.test(text);
+  }
+
+  private async finishClaudeUltracodeStart(id: string, launchedWithFlag: boolean): Promise<Record<string, unknown>> {
+    if (launchedWithFlag) {
+      return {
+        requested: true,
+        launch: "flag",
+        flag: "--effort ultracode",
+        note: "Launched with --effort ultracode. Claude Code documents that this turns ultracode on and sets effort to xhigh.",
+      };
+    }
+    const queued = await this.queueClaudeModelCommand(id, "/effort ultracode");
+    const current = this.store.getSession(id);
+    if (current && queued.ok) {
+      this.store.upsertSession({ ...current, ultracode: true, model_change_status: "queued" });
+    }
+    return {
+      requested: true,
+      launch: "queued_follow_up",
+      queued_command: "/effort ultracode",
+      queued: queued.ok,
+      error: queued.error,
+      note: "The installed claude CLI did not accept --effort ultracode with this launch, so /effort ultracode was queued as the first follow-up. The CLI confirms delivery only; check session_url to confirm ultracode is on.",
+    };
+  }
+
+  private async queueClaudeWorkflows(sessionId: string): Promise<Record<string, unknown>> {
+    const id = extractClaudeSessionId(sessionId) ?? sessionId;
+    const queued = await this.sendMessage({ engine: "claude", session_id: id, message: "/workflows" });
+    return {
+      supported: true,
+      queued: queued.ok === true,
+      slash_command: "/workflows",
+      cli_output: queued.ok === true ? { ok: true, session_id: queued.session_id, session_url: queued.session_url } : queued,
+      progress: null,
+      note: "Queued /workflows as a cloud follow-up. The official CLI confirms delivery only and does not return workflow progress text. /workflows opens an interactive progress view in the session; open session_url to inspect running or finished workflows.",
+    };
+  }
+
   async sendMessage(input: {
     engine: CloudEngine;
     session_id: string;
     message: string;
     attachments?: Attachments;
     repo?: string;
+    workflow?: boolean;
   }): Promise<Record<string, unknown>> {
+    if (input.engine !== "claude" && input.workflow === true) {
+      return unsupportedOnEngine(input.engine, "workflow", {
+        session_id: input.session_id,
+        session_url: sessionUrlFor(input.engine, input.session_id),
+      });
+    }
     if (input.engine === "codex") {
       return {
         ok: false,
@@ -747,9 +874,10 @@ export class Engines {
     }
     const target = this.store.getSession(input.session_id)?.repo ?? input.repo;
     const delivered = await prepareAttachments(input.attachments, target);
+    const message = withWorkflowKeyword(input.message, input.workflow === true);
     const res = await runCli(
       CLAUDE_BIN,
-      ["-p", (input.message.startsWith("-") ? " " : "") + input.message + delivered.note, "--cloud", input.session_id, "--output-format", "json"],
+      ["-p", (message.startsWith("-") ? " " : "") + message + delivered.note, "--cloud", input.session_id, "--output-format", "json"],
       { timeoutMs: 45_000 },
     );
 
@@ -801,6 +929,11 @@ export class Engines {
       session_id: id,
       session_url: url,
       attachments: delivered.results,
+      ...(input.workflow === true ? {
+        workflow: true,
+        prompt_prefix: "ultracode:",
+        workflow_note: "Prefixed this message with ultracode:. Claude Code documents that the keyword does not start a workflow when the prompt is delivered with -p, which is how this connector queues cloud follow-ups. Open session_url if the run does not start as a workflow.",
+      } : {}),
     };
   }
 
@@ -838,10 +971,16 @@ export class Engines {
       session_id: input.session_id,
       message,
     });
+    const commandName = normalized.slice(1).split(/\s+/)[0];
+    const workflowCommand = commandName === "deep-research" || commandName === "workflows";
     return {
       ...res,
       slash_command: message,
-      note: "Queued as a cloud follow-up message. Cloud-supported slash commands execute in the cloud VM; interactive local-TUI-only slash commands are not supported in cloud mode.",
+      ...(workflowCommand ? { workflow_command: true } : {}),
+      note: "Queued as a cloud follow-up message. Cloud-supported slash commands execute in the cloud VM; interactive local-TUI-only slash commands are not supported in cloud mode." +
+        (workflowCommand
+          ? " Bundled or saved workflows such as /deep-research are queued the same way. The CLI confirms delivery only and does not return workflow progress text."
+          : ""),
     };
   }
 

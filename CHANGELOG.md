@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+- Add optional Claude Code ultracode and dynamic workflow controls on the existing tools. Defaults stay off, and Claude, Codex and Grok Build tool names and ordinary starts are unchanged.
+- `start_session` accepts `ultracode` and `workflow`. `send_message` accepts `workflow`. `set_session_model` and `set_default_model` accept effort `ultracode`. Default ultracode is a separate boolean and stays off unless set.
+- `send_slash_command` can queue bundled or saved workflows such as `deep-research`. `get_session` accepts `workflows` to queue `/workflows`. The CLI confirms delivery only and does not return workflow progress text.
+- Codex and Grok Build return a clear not-supported result for these options.
+
 ## 1.1.0
 
 - Add Grok Build as a third engine, controlled with `CURSOR_API_KEY` and the Cloud Agents API. The engine stays disabled with a clear error until the key is set.

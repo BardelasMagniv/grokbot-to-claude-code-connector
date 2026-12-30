@@ -1,6 +1,6 @@
 {
   "name": "grokbot-to-claude-code-connector",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "MCP server for Claude Code cloud sessions, OpenAI Codex Cloud tasks, and Grok Build cloud agents",
   "license": "Apache-2.0",
   "type": "module",
