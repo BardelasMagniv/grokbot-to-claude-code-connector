@@ -2,7 +2,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { attachments } from "./attachments.ts";
-import { name, version, selectEngine } from "./config.ts";
+import { name, version, selectEngine, claudePermissionModeSchema } from "./config.ts";
 import type { Engines } from "./engines.ts";
 import { ConnectorError, failure } from "./errors.ts";
 
@@ -64,7 +64,7 @@ export function createServer(engines: Engines) {
   }, args => engines.getSession(args));
   tool("start_session", "Start a cloud session once. Binary attachments publish a dedicated Git branch when enabled.", {
     engine, prompt, ...metadata, attachments, base_sha: text.optional(), model: text.optional(), effort,
-    permission_mode: z.enum(["acceptEdits", "auto", "default", "dontAsk", "plan"]).optional(),
+    permission_mode: claudePermissionModeSchema.optional().describe("Claude Code permission mode for this session. Defaults to CLAUDE_PERMISSION_MODE, or auto if unset."),
     environment_id: text.optional(), name: text.optional(), attempts: z.number().int().min(1).max(4).optional(),
     repo_dir: text.optional(), working_dir: text.optional(), allow_local_upload: bool,
   }, args => engines.startSession(args));
@@ -93,7 +93,7 @@ export function createServer(engines: Engines) {
   tool("set_default_model", "Save defaults for future starts. Codex Cloud may ignore CLI config.", {
     engine, model: text, effort,
   }, args => engines.setDefaultModel(args));
-  tool("get_default_model", "Read saved model and effort defaults and suggestions.", { engine: engine.optional() },
+  tool("get_default_model", "Read model, effort and Claude permission mode defaults and suggestions.", { engine: engine.optional() },
     args => engines.getDefaultModels(args.engine));
   tool("set_session_model", "Queue /model and optional /effort for a tracked Claude session.", {
     ...target, model: text, effort,

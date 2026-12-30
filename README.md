@@ -111,6 +111,7 @@ Use the host's custom MCP settings. Select stdio with the command and arguments 
 | `DEFAULT_REPO` | unset | GitHub owner/name or HTTPS GitHub repository URL |
 | `CODEX_DEFAULT_ENV_ID` | unset | Codex Cloud environment for starts |
 | `CLAUDE_BIN`, `CODEX_BIN`, `GH_BIN` | `claude`, `codex`, `gh` | Executable names on PATH or absolute paths, without arguments |
+| `CLAUDE_PERMISSION_MODE` | `auto` | Default permission mode for new Claude Code cloud sessions: `auto`, `acceptEdits`, `default`, `dontAsk`, `plan`. An unsupported value prevents startup. Restart the connector after changing it. |
 | `CODEX_HOME` | `~/.codex` | Codex's own home, used to look up model suggestions |
 | `MCP_HOST`, `MCP_PORT` | `127.0.0.1`, `3917` | HTTP bind address and port |
 | `MCP_AUTH_TOKEN` | unset | HTTP bearer token, overrides file |
@@ -154,7 +155,7 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 
 `list_sessions` defaults to both engines. Pass the returned Codex `cursor` to fetch another page. Claude picker rows lack IDs. Use `track_session` with the ID and exact title to enable monitoring. An untracked Claude lookup needs `repo` or a default. Picker titles can collide. A recent PR or commit can suggest completion even when work continues. Verify important decisions in the provider UI.
 
-Claude starts normally use an empty Git stub with the configured GitHub remote. Optional `working_dir` (alias `repo_dir`) selects an allowed checkout. Setting `allow_local_upload: true` with that checkout permits automated trust and repository upload prompts. Review the entire checkout before enabling this. `environment_id` can select a Claude self-hosted environment. `permission_mode` is optional. Both engines accept `base_sha` as context. New sessions use CLI model defaults until configured. Omitting effort on a default update preserves its previous value.
+Claude starts normally use an empty Git stub with the configured GitHub remote. Optional `working_dir` (alias `repo_dir`) selects an allowed checkout. Setting `allow_local_upload: true` with that checkout permits automated trust and repository upload prompts. Review the entire checkout before enabling this. `environment_id` can select a Claude self-hosted environment. `permission_mode` optionally overrides the Claude permission mode for one session. If omitted, the connector uses `CLAUDE_PERMISSION_MODE`, which defaults to `auto`. In auto mode, Claude Code runs actions after a background classifier checks them; this differs from bypassing permissions. `get_default_model` and `engine_status` show the configured Claude default. Codex sessions are unaffected. Both engines accept `base_sha` as context. New sessions use CLI model defaults until configured. Omitting effort on a default update preserves its previous value.
 
 Tool responses include JSON as text and structured content. Failures set MCP `isError`. Unsupported controls include the UI link in `error.details.session_url`, for example
 

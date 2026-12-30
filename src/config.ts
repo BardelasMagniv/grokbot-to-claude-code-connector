@@ -16,6 +16,15 @@ function integer(key: string, fallback: number, min = 1, max = 2_147_483_647) {
 
 export const stateDir = path.resolve(env.STATE_DIR || path.join(os.homedir(), ".config", name));
 export const claudeBin = env.CLAUDE_BIN || "claude";
+export const claudePermissionModeSchema = z.enum(["auto", "acceptEdits", "default", "dontAsk", "plan"]);
+export function parseClaudePermissionMode(value?: string) {
+  const parsed = claudePermissionModeSchema.safeParse(value || "auto");
+  if (!parsed.success) {
+    throw new Error("Invalid CLAUDE_PERMISSION_MODE. Use auto, acceptEdits, default, dontAsk, or plan.");
+  }
+  return parsed.data;
+}
+export const claudePermissionMode = parseClaudePermissionMode(env.CLAUDE_PERMISSION_MODE);
 export const codexBin = env.CODEX_BIN || "codex";
 export const pollMs = integer("POLL_INTERVAL_MS", 180000, 0);
 export const idleMinutes = integer("CLAUDE_IDLE_ATTENTION_MIN", 10);

@@ -1,7 +1,7 @@
 import { cliError, runCli } from "./cli.ts";
 import { prepareAttachments, type Attachments } from "./attachments.ts";
 import { ConnectorError } from "./errors.ts";
-import { allowedPath, attachmentMode, maxBytes, checkoutDirs, claudeBin as CLAUDE_BIN, codexBin as CODEX_BIN, policy, repository, stateDir } from "./config.ts";
+import { claudePermissionMode, claudePermissionModeSchema, allowedPath, attachmentMode, maxBytes, checkoutDirs, claudeBin as CLAUDE_BIN, codexBin as CODEX_BIN, policy, repository, stateDir } from "./config.ts";
 import { findClaudeCloudUrl, runClaudeCloudPty } from "./claude-pty.ts";
 import { ClaudeStatusMonitor, normalizeTitle } from "./claude-status.ts";
 import fs from "node:fs";
@@ -128,7 +128,7 @@ export class Engines {
           capabilities: CAPABILITY_MATRICES.codex,
         },
       },
-      default_models: this.store.modelDefaults.get(),
+      default_models: this.effectiveDefaults(),
       webhook: this.webhook.getStatus(),
       tracked_sessions_count: this.store.listSessions().length,
       last_poll_at: this.store.getLastPollAt() ?? null,
@@ -333,6 +333,9 @@ export class Engines {
     const envId = input.environment_id || process.env.CODEX_DEFAULT_ENV_ID;
     const claude = input.engine === "claude";
     if (!claude && !envId) throw new ConnectorError("ENV_REQUIRED", "Pass environment_id or set CODEX_DEFAULT_ENV_ID.");
+    if (claude && input.permission_mode !== undefined && !claudePermissionModeSchema.safeParse(input.permission_mode).success) {
+      throw new ConnectorError("INVALID_ARGUMENT", "Invalid Claude permission_mode. Use auto, acceptEdits, default, dontAsk, or plan.");
+    }
     if (claude && this.launching) throw new ConnectorError("BUSY", "Claude launch already in progress. Check list_sessions.");
     if (claude) this.launching = true;
     let delivered: Awaited<ReturnType<typeof prepareAttachments>> | undefined;
@@ -356,7 +359,7 @@ export class Engines {
       if (claude) {
         if (model) args.push("--model", model);
         if (effort) args.push("--effort", effort);
-        if (input.permission_mode) args.push("--permission-mode", input.permission_mode);
+        args.push("--permission-mode", input.permission_mode ?? claudePermissionMode);
         if (input.environment_id) args.push("--environment", input.environment_id);
         if (input.name) args.push("--name", input.name);
       } else {
@@ -401,8 +404,16 @@ export class Engines {
     }
   }
 
-  getDefaultModels(engine?: CloudEngine): Record<string, unknown> {
+  private effectiveDefaults() {
     const defaults = this.store.modelDefaults.get();
+    return {
+      ...defaults,
+      claude: { ...defaults.claude, permission_mode: claudePermissionMode },
+    };
+  }
+
+  getDefaultModels(engine?: CloudEngine): Record<string, unknown> {
+    const defaults = this.effectiveDefaults();
     const engines: CloudEngine[] = engine ? [engine] : ["claude", "codex"];
     return {
       ok: true,

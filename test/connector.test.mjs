@@ -16,6 +16,7 @@ Object.assign(process.env, {
   STATE_DIR: root, ATTACHMENT_MODE: "git", MAX_ATTACHMENT_MB: "1", ATTACHMENT_ALLOWED_DIRS: files,
   WEBHOOK_URL: "", WEBHOOK_SECRET: "", DEFAULT_REPO: "", CODEX_DEFAULT_ENV_ID: "",
   ENGINE_ORDER: "claude,codex", ENGINE_FALLBACK: "unavailable,exhausted,quota_low", SIMPLE_TASK_ENGINE: "",
+  CLAUDE_PERMISSION_MODE: "",
   QUOTA_LOW_PCT: "10", CLAUDE_BIN: "fake-claude", CODEX_BIN: "fake-codex", GH_BIN: "fake-gh",
 });
 const { Engines } = await import("../dist/engines.js");
@@ -252,4 +253,92 @@ test("polling follows Codex pages, queues the terminal event and stops polling t
   assert.equal(events.length, 1);
   assert.equal(events[0].event, "finished");
   assert.equal(events[0].label, "docs");
+});
+
+test("Claude sessions default to auto and support per-call permission modes", async () => {
+  const service = engines();
+  const launch = async (extra = {}) => {
+    await service.startSession({ engine: "claude", repo, prompt: "Review", ...extra });
+    return calls.filter(c => c.bin === "/usr/bin/script").at(-1).args[1];
+  };
+  assert.ok((await launch()).endsWith("'--permission-mode' 'auto'"));
+  for (const mode of ["auto", "acceptEdits", "default", "dontAsk", "plan"]) {
+    assert.ok((await launch({ permission_mode: mode })).endsWith("'--permission-mode' '" + mode + "'"));
+  }
+  assert.ok((await launch()).endsWith("'--permission-mode' 'auto'"));
+  assert.equal(service.getDefaultModels("claude").defaults.claude.permission_mode, "auto");
+  assert.equal((await service.getEngineStatus()).default_models.claude.permission_mode, "auto");
+
+  calls.length = 0;
+  await assert.rejects(service.startSession({ engine: "claude", repo, prompt: "Review", permission_mode: "bypassPermissions" }),
+    { code: "INVALID_ARGUMENT" });
+  assert.equal(calls.length, 0);
+
+  await service.startSession({ engine: "codex", repo, environment_id: "demo", prompt: "Review" });
+  assert.ok(!calls.at(-1).args.includes("--permission-mode"));
+});
+
+test("CLAUDE_PERMISSION_MODE configures Claude launches and rejects unsupported values", async () => {
+  const code = [
+    "import childProcess from \"node:child_process\";",
+    "import { syncBuiltinESMExports } from \"node:module\";",
+    "import { EventEmitter } from \"node:events\";",
+    "import { PassThrough } from \"node:stream\";",
+    "import { pathToFileURL } from \"node:url\";",
+    "const launches = [];",
+    "childProcess.spawn = (bin, args) => {",
+    "  launches.push({ bin, args });",
+    "  const child = Object.assign(new EventEmitter(), {",
+    "    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()",
+    "  });",
+    "  queueMicrotask(() => {",
+    "    if (args.includes(\"ls-remote\")) child.stdout.write(\"ref: refs/heads/main\\tHEAD\\n\");",
+    "    if (bin === \"/usr/bin/script\") child.stdout.write(\"https://claude.ai/code/cse_permissiontest12345\");",
+    "    child.emit(\"close\", 0);",
+    "  });",
+    "  return child;",
+    "};",
+    "syncBuiltinESMExports();",
+    "const load = name => import(pathToFileURL(process.cwd() + \"/dist/\" + name + \".js\").href);",
+    "const { Engines } = await load(\"engines\");",
+    "const { StateStore } = await load(\"state\");",
+    "const { WebhookNotifier } = await load(\"webhook\");",
+    "const { createServer } = await load(\"server\");",
+    "const store = new StateStore(process.env.TEST_STATE_FILE);",
+    "const service = new Engines(store, new WebhookNotifier(store));",
+    "const commands = [];",
+    "for (const extra of [{}, { permission_mode: \"auto\" }]) {",
+    "  await service.startSession({ engine: \"claude\", repo: \"sample/project\", prompt: \"Review\", ...extra });",
+    "  commands.push(launches.filter(c => c.bin === \"/usr/bin/script\").at(-1).args[1]);",
+    "}",
+    "console.log(JSON.stringify({",
+    "  commands,",
+    "  defaults: service.getDefaultModels().defaults,",
+    "  status: (await service.getEngineStatus()).default_models",
+    "}));"
+  ].join("\n");
+  const run = mode => new Promise((resolve, reject) => {
+    const child = orig(process.execPath, ["--input-type=module", "-e", code], {
+      env: { ...process.env, CLAUDE_PERMISSION_MODE: mode, TEST_STATE_FILE: stateFile() },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "", err = "";
+    child.stdout.on("data", d => out += d);
+    child.stderr.on("data", d => err += d);
+    child.on("error", reject);
+    child.on("close", status => resolve({ status, out, err }));
+  });
+
+  const configured = await run("plan");
+  assert.equal(configured.status, 0, configured.err);
+  const result = JSON.parse(configured.out);
+  assert.ok(result.commands[0].endsWith("'--permission-mode' 'plan'"));
+  assert.ok(result.commands[1].endsWith("'--permission-mode' 'auto'"));
+  assert.equal(result.defaults.claude.permission_mode, "plan");
+  assert.equal(result.status.claude.permission_mode, "plan");
+  assert.equal(result.defaults.codex.permission_mode, undefined);
+
+  const invalid = await run("bypassPermissions");
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.err, /Invalid CLAUDE_PERMISSION_MODE/);
 });
