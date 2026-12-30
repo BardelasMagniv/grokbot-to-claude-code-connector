@@ -14,6 +14,21 @@ import {
 } from "./types.ts";
 import type { WebhookNotifier } from "./webhook.ts";
 import { CODEX_MODEL_NOTE, knownModels, validateModel, type Effort } from "./models.ts";
+import {
+  extractGrokSessionId,
+  grokAgentIdFromKey,
+  grokEnabled,
+  grokRequest,
+  grokSessionUrl,
+  grokTerminal,
+  mapGrokStatus,
+  requireGrok,
+  type GrokAgent,
+  type GrokConversationMessage,
+  type GrokImage,
+  type GrokRun,
+} from "./grok.ts";
+import { setTimeout as sleep } from "node:timers/promises";
 
 export function claudeSessionUrl(sessionId: string): string {
   if (sessionId.startsWith("http://") || sessionId.startsWith("https://")) {
@@ -37,6 +52,37 @@ export function extractClaudeSessionId(raw: string): string | null {
 export function extractCodexTaskId(raw: string): string | null {
   const m = raw.match(/\b(task_[A-Za-z0-9_-]{8,})\b/);
   return m ? m[1] : null;
+}
+
+function sessionUrlFor(engine: CloudEngine, id: string): string {
+  switch (engine) {
+    case "claude": return claudeSessionUrl(id);
+    case "codex": return codexTaskUrl(id);
+    case "grok": return grokSessionUrl(id);
+    default: {
+      const exhaustive: never = engine;
+      return exhaustive;
+    }
+  }
+}
+
+function compactLine(row: Record<string, unknown>): string {
+  return [row.engine, row.session_id || row.id, row.status || row.live_status || row.last_seen_status,
+    row.label, row.title || row.name, row.pr_url, row.session_url || row.url]
+    .filter(value => value !== undefined && value !== null && value !== "")
+    .join(" | ");
+}
+
+function imageAttachments(items: Attachments): GrokImage[] {
+  const images: GrokImage[] = [];
+  for (const item of items ?? []) {
+    if (images.length >= 5) break;
+    if ("url" in item && /\.(png|jpe?g|gif|webp)(?:$|\?)/i.test(item.url)) images.push({ url: item.url });
+    else if ("data_base64" in item && /^image\/(png|jpeg|gif|webp)$/.test(item.mime_type)) {
+      images.push({ data: item.data_base64, mimeType: item.mime_type });
+    }
+  }
+  return images;
 }
 
 async function ensureGitStubForRepo(repo: string): Promise<string> {
@@ -80,11 +126,12 @@ export class Engines {
   }
 
   async getEngineStatus(): Promise<Record<string, unknown>> {
-    const [claudeVer, claudeAuth, codexVer, codexAuth] = await Promise.all([
+    const [claudeVer, claudeAuth, codexVer, codexAuth, grok] = await Promise.all([
       runCli(CLAUDE_BIN, ["--version"], { timeoutMs: 10_000, readOnly: true }),
       runCli(CLAUDE_BIN, ["auth", "status"], { timeoutMs: 15_000, readOnly: true }),
       runCli(CODEX_BIN, ["--version"], { timeoutMs: 10_000, readOnly: true }),
       runCli(CODEX_BIN, ["login", "status"], { timeoutMs: 15_000, readOnly: true }),
+      this.grokEngineStatus(),
     ]);
 
     let claudeAuthParsed: Record<string, unknown> = { loggedIn: false };
@@ -127,6 +174,7 @@ export class Engines {
           quota_note: "Codex CLI does not expose remaining quota via CLI.",
           capabilities: CAPABILITY_MATRICES.codex,
         },
+        grok,
       },
       default_models: this.effectiveDefaults(),
       webhook: this.webhook.getStatus(),
@@ -174,6 +222,9 @@ export class Engines {
     env_id?: string;
     limit?: number;
     cursor?: string;
+    label?: string;
+    status?: string;
+    compact?: boolean;
   }): Promise<Record<string, unknown>> {
     const target = input.engine ?? "all";
     const result: Record<string, unknown> = { engine_filter: target };
@@ -226,17 +277,52 @@ export class Engines {
       };
     }
 
-    return result;
+    if (target === "grok" || (target === "all" && grokEnabled())) {
+      try {
+        result.grok = await this.listGrokSessions(input);
+      } catch (error) {
+        if (target === "grok") throw error;
+        const cause = error instanceof ConnectorError ? error : new ConnectorError("PROVIDER_FAILED", "Grok Build list failed.");
+        result.grok = { enabled: grokEnabled(), source: "grok_build_api", error: cause.message, sessions: [] };
+      }
+    } else if (target === "all") {
+      result.grok = {
+        enabled: false,
+        source: "disabled",
+        note: "Grok Build is disabled until CURSOR_API_KEY is set.",
+        sessions: [],
+      };
+    }
+
+    return this.filterListedSessions(result, input);
   }
 
   async getSession(input: {
     engine: CloudEngine;
-    session_id: string;
+    session_id?: string;
+    session_ids?: string[];
     repo?: string;
     include_diff?: boolean;
     attempt?: number;
+    include_conversation?: boolean;
+    conversation_limit?: number;
+    include_artifacts?: boolean;
+    artifact_path?: string;
+    wait_ms?: number;
   }): Promise<Record<string, unknown>> {
+    if (input.session_ids?.length) {
+      const sessions = [];
+      for (const session_id of input.session_ids) {
+        sessions.push(await this.getSession({ ...input, session_id, session_ids: undefined, wait_ms: undefined }));
+      }
+      return { engine: input.engine, sessions, count: sessions.length };
+    }
+    if (!input.session_id) throw new ConnectorError("INVALID_ARGUMENT", "Pass session_id or session_ids.");
+    if (input.wait_ms && input.wait_ms > 0) return this.waitForSession({ ...input, session_id: input.session_id });
+
     const tracked = this.store.getSession(input.session_id);
+
+    if (input.engine === "grok") return this.getGrokSession(input as typeof input & { session_id: string });
 
     if (input.engine === "claude") {
       const id = extractClaudeSessionId(input.session_id) ?? input.session_id;
@@ -274,6 +360,22 @@ export class Engines {
         checked_at: evaluated.checked_at,
         note: "Live status derived from official 'claude --teleport' activity age + read-only GitHub PR/commit correlation. Official CLI does not expose live permission-prompt or question text; open session_url to inspect/answer.",
         tracked: tracked ?? null,
+        status: evaluated.status,
+        pr_url: evaluated.prs[0]?.url ?? null,
+        branch: tracked?.branch ?? evaluated.prs[0]?.head ?? null,
+        last_activity: evaluated.teleport_updated_text,
+        last_message: null,
+        waiting_on_input: evaluated.status === "idle_needs_attention_inferred",
+        conversation: input.include_conversation ? {
+          supported: false,
+          messages: [],
+          note: "Official claude CLI cannot fetch cloud session messages. Open session_url.",
+        } : undefined,
+        artifacts: input.include_artifacts ? {
+          supported: false,
+          items: [],
+          note: "Claude Code cloud artifacts are not exposed by the official CLI.",
+        } : undefined,
       };
     }
 
@@ -308,6 +410,21 @@ export class Engines {
       diff: diffText,
       diff_error: null,
       pr_note: "Codex Cloud CLI does not expose PR URLs directly; check session_url in ChatGPT Codex web UI.",
+      pr_url: null,
+      branch: tracked?.branch ?? null,
+      last_activity: liveTask?.updated_at ?? tracked?.updated_at ?? null,
+      last_message: statusRes.stdout.trim() || null,
+      waiting_on_input: /question|input|approval|permission/i.test(String(liveTask?.status ?? "")),
+      conversation: input.include_conversation ? {
+        supported: false,
+        messages: [],
+        note: "Codex Cloud CLI does not expose the full conversation. Open session_url.",
+      } : undefined,
+      artifacts: input.include_artifacts ? {
+        supported: false,
+        items: [],
+        note: "Codex Cloud artifacts are not exposed by the CLI. Use include_diff for the unified diff.",
+      } : undefined,
     };
   }
 
@@ -328,8 +445,25 @@ export class Engines {
     repo_dir?: string;
     working_dir?: string;
     allow_local_upload?: boolean;
+    auto_create_pr?: boolean;
+    idempotency_key?: string;
   }): Promise<Record<string, unknown>> {
+    if (input.idempotency_key) {
+      const prior = this.store.getStart(input.idempotency_key);
+      if (prior) {
+        if (prior.engine !== input.engine) {
+          throw new ConnectorError("CONFLICT", "That idempotency_key was already used with a different engine.");
+        }
+        const tracked = this.store.getSession(prior.session_id);
+        return {
+          ok: true, engine: input.engine, runs_in_cloud: true, session_id: prior.session_id,
+          session_url: tracked?.session_url ?? sessionUrlFor(input.engine, prior.session_id),
+          tracked: tracked ?? null, idempotent_replay: true,
+        };
+      }
+    }
     const repo = repository(input.repo);
+    if (input.engine === "grok") return this.startGrokSession(input, repo);
     const envId = input.environment_id || process.env.CODEX_DEFAULT_ENV_ID;
     const claude = input.engine === "claude";
     if (!claude && !envId) throw new ConnectorError("ENV_REQUIRED", "Pass environment_id or set CODEX_DEFAULT_ENV_ID.");
@@ -386,6 +520,7 @@ export class Engines {
         title: input.name || input.prompt.slice(0, 120),
         last_seen_status: claude ? "started" : "pending", created_at: now, updated_at: now,
       });
+      if (input.idempotency_key) this.store.rememberStart(input.idempotency_key, input.engine, id);
       return {
         ok: true, engine: input.engine, runs_in_cloud: true, session_id: id,
         session_url: tracked.session_url, tracked, attachments: delivered.results,
@@ -414,13 +549,16 @@ export class Engines {
 
   getDefaultModels(engine?: CloudEngine): Record<string, unknown> {
     const defaults = this.effectiveDefaults();
-    const engines: CloudEngine[] = engine ? [engine] : ["claude", "codex"];
+    const engines: CloudEngine[] = engine ? [engine] : ["claude", "codex", "grok"];
     return {
       ok: true,
       defaults: engine ? { [engine]: defaults[engine] } : defaults,
       known_models: Object.fromEntries(engines.map((e) => [e, knownModels(e)])),
       note: "Known models are suggestions only; any non-empty model name is accepted. A null default means the engine's own CLI default is used.",
       ...(engines.includes("codex") ? { codex_note: CODEX_MODEL_NOTE } : {}),
+      ...(engines.includes("grok") ? { grok_note: grokEnabled()
+        ? "Call engine_status or get_default_model after setting CURSOR_API_KEY; live Grok Build models come from GET /v1/models."
+        : "Grok Build is disabled until CURSOR_API_KEY is set." } : {}),
     };
   }
 
@@ -450,6 +588,18 @@ export class Engines {
         requested_model: model,
         requested_effort: input.effort ?? null,
         reason: "Codex Cloud CLI cannot change the model or effort of an existing cloud task. Use session_url in the ChatGPT Codex web UI.",
+      };
+    }
+    if (input.engine === "grok") {
+      return {
+        ok: false,
+        supported: false,
+        engine: "grok",
+        session_id: input.session_id,
+        session_url: grokSessionUrl(input.session_id),
+        requested_model: model,
+        requested_effort: input.effort ?? null,
+        reason: "The Cloud Agents API cannot change the model of an existing agent. Start a new session with the desired model.",
       };
     }
 
@@ -590,6 +740,7 @@ export class Engines {
         reason: "codex cloud CLI has no follow-up/steering subcommand. Follow up via session_url in ChatGPT Codex web UI.",
       };
     }
+    if (input.engine === "grok") return this.sendGrokMessage(input);
 
     if (!/^(?:session|cse)_[A-Za-z0-9_-]{8,}$/.test(input.session_id)) {
       throw new ConnectorError("INVALID_SESSION", "Expected an existing Claude cloud session ID.");
@@ -669,6 +820,16 @@ export class Engines {
         reason: "codex cloud CLI does not support slash commands for cloud tasks.",
       };
     }
+    if (input.engine === "grok") {
+      return {
+        ok: false,
+        supported: false,
+        engine: "grok",
+        session_id: input.session_id,
+        session_url: grokSessionUrl(input.session_id),
+        reason: "The Cloud Agents API has no slash-command endpoint. Send a follow-up with send_message.",
+      };
+    }
 
     const normalized = input.command.startsWith("/") ? input.command : "/" + input.command;
     const message = input.args?.trim() ? normalized + " " + input.args.trim() : normalized;
@@ -690,10 +851,12 @@ export class Engines {
     decision: "approve" | "deny";
     reason?: string;
   }): Record<string, unknown> {
-    const url =
-      input.engine === "claude"
-        ? claudeSessionUrl(input.session_id)
-        : codexTaskUrl(input.session_id);
+    const url = sessionUrlFor(input.engine, input.session_id);
+    const reason = input.engine === "claude"
+      ? "Official claude CLI does not expose a cloud permission approval/denial command. Open session_url on claude.ai/code to approve or deny."
+      : input.engine === "codex"
+        ? "Codex Cloud tasks run autonomously in cloud sandboxes with no CLI approval endpoint."
+        : "Grok Build cloud agents have no connector approval endpoint. Open session_url to inspect the run.";
     return {
       ok: false,
       supported: false,
@@ -701,18 +864,13 @@ export class Engines {
       session_id: input.session_id,
       requested_decision: input.decision,
       session_url: url,
-      reason:
-        input.engine === "claude"
-          ? "Official claude CLI does not expose a cloud permission approval/denial command. Open session_url on claude.ai/code to approve or deny."
-          : "Codex Cloud tasks run autonomously in cloud sandboxes with no CLI approval endpoint.",
+      reason,
     };
   }
 
-  stopSession(input: { engine: CloudEngine; session_id: string }): Record<string, unknown> {
-    const url =
-      input.engine === "claude"
-        ? claudeSessionUrl(input.session_id)
-        : codexTaskUrl(input.session_id);
+  async stopSession(input: { engine: CloudEngine; session_id: string }): Promise<Record<string, unknown>> {
+    if (input.engine === "grok") return this.stopGrokSession(input.session_id);
+    const url = sessionUrlFor(input.engine, input.session_id);
     return {
       ok: false,
       supported: false,
@@ -726,11 +884,9 @@ export class Engines {
     };
   }
 
-  archiveSession(input: { engine: CloudEngine; session_id: string }): Record<string, unknown> {
-    const url =
-      input.engine === "claude"
-        ? claudeSessionUrl(input.session_id)
-        : codexTaskUrl(input.session_id);
+  async archiveSession(input: { engine: CloudEngine; session_id: string; permanent?: boolean }): Promise<Record<string, unknown>> {
+    if (input.engine === "grok") return this.archiveGrokSession(input.session_id, input.permanent === true);
+    const url = sessionUrlFor(input.engine, input.session_id);
     return {
       ok: false,
       supported: false,
@@ -760,8 +916,10 @@ export class Engines {
     const id =
       input.engine === "claude"
         ? extractClaudeSessionId(input.session_id) ?? input.session_id
-        : extractCodexTaskId(input.session_id) ?? input.session_id;
-    const url = input.engine === "claude" ? claudeSessionUrl(id) : codexTaskUrl(id);
+        : input.engine === "codex"
+          ? extractCodexTaskId(input.session_id) ?? input.session_id
+          : extractGrokSessionId(input.session_id) ?? input.session_id;
+    const url = sessionUrlFor(input.engine, id);
     return this.store.upsertSession({
       id,
       engine: input.engine,
@@ -775,5 +933,364 @@ export class Engines {
       updated_at: now,
       notes: input.notes,
     });
+  }
+
+  private async grokEngineStatus(): Promise<Record<string, unknown>> {
+    if (!grokEnabled()) {
+      return {
+        enabled: false,
+        auth: { loggedIn: false },
+        note: "Grok Build is disabled. Set CURSOR_API_KEY to enable Cloud Agents API access.",
+        capabilities: CAPABILITY_MATRICES.grok,
+      };
+    }
+    try {
+      const [me, models] = await Promise.all([
+        grokRequest<Record<string, unknown>>("GET", "/v1/me", { readOnly: true, timeoutMs: 15_000 }),
+        grokRequest<{ items?: { id?: string }[] }>("GET", "/v1/models", { readOnly: true, timeoutMs: 15_000 }),
+      ]);
+      return {
+        enabled: true,
+        auth: {
+          loggedIn: true,
+          apiKeyName: me.apiKeyName ?? null,
+          createdAt: me.createdAt ?? null,
+          userEmail: me.userEmail ?? null,
+        },
+        models: (models.items ?? []).map(item => item.id).filter(Boolean),
+        quota_note: "GET /v1/me identifies the key. Remaining plan quota is not exposed. Per-agent token usage is available from the usage API.",
+        capabilities: CAPABILITY_MATRICES.grok,
+      };
+    } catch (error) {
+      const cause = error instanceof ConnectorError ? error : new ConnectorError("PROVIDER_FAILED", "Grok Build status check failed.");
+      return {
+        enabled: true,
+        auth: { loggedIn: false, error: cause.message },
+        error: { code: cause.code, message: cause.message },
+        capabilities: CAPABILITY_MATRICES.grok,
+      };
+    }
+  }
+
+  private filterListedSessions(result: Record<string, unknown>, input: { label?: string; status?: string; compact?: boolean }) {
+    const match = (row: Record<string, unknown>) => {
+      const label = String(row.label ?? "");
+      const status = String(row.status ?? row.live_status ?? row.last_seen_status ?? (row.live as { status?: string } | undefined)?.status ?? "");
+      if (input.label && label !== input.label) return false;
+      if (input.status && status.toLowerCase() !== input.status.toLowerCase()) return false;
+      return true;
+    };
+    for (const engine of ["claude", "codex", "grok"] as const) {
+      const block = result[engine] as { sessions?: Record<string, unknown>[] } | undefined;
+      if (!block?.sessions) continue;
+      block.sessions = block.sessions.filter(match);
+      if (input.compact) {
+        block.sessions = block.sessions.map(row => ({
+          engine,
+          session_id: row.id ?? row.session_id,
+          status: row.status ?? row.live_status ?? row.last_seen_status ?? (row.live as { status?: string } | undefined)?.status ?? null,
+          title: row.title ?? row.name ?? null,
+          label: row.label ?? null,
+          session_url: row.session_url ?? row.url ?? null,
+          pr_url: row.pr_url ?? (row.target as { prUrl?: string } | undefined)?.prUrl ?? null,
+          line: compactLine({ engine, ...row, session_id: row.id ?? row.session_id }),
+        }));
+      }
+    }
+    if (input.compact) result.compact = true;
+    return result;
+  }
+
+  private async listGrokSessions(input: { limit?: number; cursor?: string }): Promise<Record<string, unknown>> {
+    if (!grokEnabled()) {
+      if (input) {
+        throw new ConnectorError("ENGINE_DISABLED", "Grok Build is disabled. Set CURSOR_API_KEY to a Cloud Agents API key, then retry.");
+      }
+    }
+    requireGrok();
+    const listed = await grokRequest<{ items?: GrokAgent[]; nextCursor?: string }>("GET", "/v1/agents", {
+      readOnly: true,
+      query: { limit: Math.min(20, Math.max(1, input.limit ?? 20)), cursor: input.cursor },
+    });
+    const trackedById = new Map(this.store.listSessions("grok").map(s => [s.id, s]));
+    return {
+      enabled: true,
+      source: "grok_build_api",
+      cursor: listed.nextCursor ?? null,
+      sessions: (listed.items ?? []).map(agent => {
+        const tracked = trackedById.get(agent.id);
+        return {
+          ...agent,
+          session_id: agent.id,
+          session_url: agent.url ?? grokSessionUrl(agent.id),
+          status: mapGrokStatus(agent.status),
+          provider_status: agent.status ?? null,
+          tracked: Boolean(tracked),
+          label: tracked?.label ?? null,
+          title: tracked?.title ?? agent.name ?? null,
+        };
+      }),
+    };
+  }
+
+  private async loadGrokSnapshot(id: string) {
+    const agent = await grokRequest<GrokAgent>("GET", "/v1/agents/" + encodeURIComponent(id), { readOnly: true });
+    let run: GrokRun | null = null;
+    if (agent.latestRunId) {
+      run = await grokRequest<GrokRun>(
+        "GET",
+        "/v1/agents/" + encodeURIComponent(id) + "/runs/" + encodeURIComponent(agent.latestRunId),
+        { readOnly: true },
+      );
+    }
+    const git = run?.git?.branches?.[0];
+    const status = mapGrokStatus(agent.status, run?.status);
+    return { agent, run, git, status };
+  }
+
+  private async getGrokSession(input: {
+    session_id: string;
+    include_conversation?: boolean;
+    conversation_limit?: number;
+    include_artifacts?: boolean;
+    artifact_path?: string;
+  }): Promise<Record<string, unknown>> {
+    requireGrok();
+    const id = extractGrokSessionId(input.session_id) ?? input.session_id;
+    const { agent, run, git, status } = await this.loadGrokSnapshot(id);
+    const tracked = this.store.getSession(id);
+    if (tracked && tracked.last_seen_status !== status) {
+      this.store.upsertSession({ ...tracked, last_seen_status: status, branch: git?.branch ?? tracked.branch });
+    }
+    const conversation = input.include_conversation ? await this.readGrokConversation(id, input.conversation_limit ?? 20) : undefined;
+    let artifacts: Record<string, unknown> | undefined;
+    if (input.include_artifacts || input.artifact_path) {
+      const listed = await grokRequest<{ items?: { path: string; sizeBytes?: number; updatedAt?: string }[] }>(
+        "GET", "/v1/agents/" + encodeURIComponent(id) + "/artifacts", { readOnly: true },
+      );
+      artifacts = { supported: true, items: listed.items ?? [] };
+      if (input.artifact_path) {
+        artifacts.download = await grokRequest<{ url: string; expiresAt: string }>(
+          "GET", "/v1/agents/" + encodeURIComponent(id) + "/artifacts/download",
+          { readOnly: true, query: { path: input.artifact_path } },
+        );
+      }
+    }
+    return {
+      engine: "grok",
+      session_id: id,
+      session_url: agent.url ?? grokSessionUrl(id),
+      runs_in_cloud: true,
+      status,
+      provider_status: agent.status ?? null,
+      run_status: run?.status ?? null,
+      run_id: run?.id ?? agent.latestRunId ?? null,
+      pr_url: git?.prUrl ?? null,
+      branch: git?.branch ?? tracked?.branch ?? null,
+      last_activity: run?.updatedAt ?? agent.updatedAt ?? null,
+      last_message: run?.result ?? conversation?.messages?.at(-1)?.text ?? null,
+      waiting_on_input: false,
+      waiting_on: status === "running" ? "The agent is still working." : status === "finished" ? "The latest run finished." : "See session_url.",
+      agent,
+      run,
+      tracked: tracked ?? null,
+      conversation,
+      artifacts,
+    };
+  }
+
+  private async readGrokConversation(id: string, limit: number) {
+    try {
+      const body = await grokRequest<{ messages?: GrokConversationMessage[] }>(
+        "GET", "/v0/agents/" + encodeURIComponent(id) + "/conversation", { readOnly: true },
+      );
+      const messages = (body.messages ?? []).slice(-Math.max(1, limit)).map(message => ({
+        id: message.id ?? null,
+        role: message.type === "user_message" ? "user" : "assistant",
+        text: message.text ?? "",
+      }));
+      return { supported: true, source: "v0_conversation", messages };
+    } catch (error) {
+      const runs = await grokRequest<{ items?: GrokRun[] }>(
+        "GET", "/v1/agents/" + encodeURIComponent(id) + "/runs", { readOnly: true, query: { limit: 20 } },
+      );
+      const messages = [];
+      for (const item of [...(runs.items ?? [])].reverse()) {
+        const run = item.result ? item : await grokRequest<GrokRun>(
+          "GET", "/v1/agents/" + encodeURIComponent(id) + "/runs/" + encodeURIComponent(item.id), { readOnly: true },
+        );
+        if (run.result) messages.push({ id: run.id, role: "assistant", text: run.result });
+      }
+      return {
+        supported: true,
+        source: "run_results",
+        messages: messages.slice(-Math.max(1, limit)),
+        note: "The v1 API has no conversation endpoint. Returned final run replies because the legacy conversation read failed." +
+          (error instanceof ConnectorError ? " " + error.message : ""),
+      };
+    }
+  }
+
+  private async waitForSession(input: {
+    engine: CloudEngine;
+    session_id: string;
+    repo?: string;
+    wait_ms?: number;
+  }): Promise<Record<string, unknown>> {
+    const deadline = Date.now() + Math.min(120_000, Math.max(0, input.wait_ms ?? 0));
+    let latest: Record<string, unknown> = {};
+    while (true) {
+      latest = await this.getSession({ engine: input.engine, session_id: input.session_id, repo: input.repo });
+      const status = String(latest.status ?? latest.live_status ?? "unknown");
+      const waiting = latest.waiting_on_input === true;
+      if (grokTerminal(status) || waiting || ["finished", "error", "cancelled", "archived", "ready", "completed", "done"].includes(status.toLowerCase())) {
+        return {
+          engine: input.engine,
+          session_id: input.session_id,
+          session_url: latest.session_url,
+          status,
+          waiting_on_input: waiting,
+          pr_url: latest.pr_url ?? null,
+          branch: latest.branch ?? null,
+          last_message: latest.last_message ?? latest.waiting_on ?? null,
+          timed_out: false,
+        };
+      }
+      if (Date.now() >= deadline) {
+        return {
+          engine: input.engine,
+          session_id: input.session_id,
+          session_url: latest.session_url,
+          status,
+          waiting_on_input: waiting,
+          pr_url: latest.pr_url ?? null,
+          last_message: latest.last_message ?? latest.waiting_on ?? null,
+          timed_out: true,
+        };
+      }
+      await sleep(1500);
+    }
+  }
+
+  private async startGrokSession(input: {
+    engine: CloudEngine;
+    prompt: string;
+    attachments?: Attachments;
+    repo?: string;
+    branch?: string;
+    base_sha?: string;
+    model?: string;
+    name?: string;
+    label?: string;
+    auto_create_pr?: boolean;
+    idempotency_key?: string;
+  }, repo: string): Promise<Record<string, unknown>> {
+    requireGrok();
+    const defaults = this.store.modelDefaults.get().grok;
+    const model = input.model || defaults.model || undefined;
+    const delivered = await prepareAttachments(input.attachments, repo);
+    const images = imageAttachments(input.attachments);
+    const prompt = input.prompt + delivered.note;
+    const body: Record<string, unknown> = {
+      prompt: { text: prompt, ...(images.length ? { images } : {}) },
+      repos: [{ url: "https://github.com/" + repo, startingRef: input.branch || input.base_sha || undefined }],
+      autoCreatePR: input.auto_create_pr === true,
+    };
+    if (model) body.model = { id: model };
+    if (input.name) body.name = input.name.slice(0, 100);
+    if (input.idempotency_key) body.agentId = grokAgentIdFromKey(input.idempotency_key);
+    let created: { agent?: GrokAgent; run?: GrokRun };
+    try {
+      created = await grokRequest("POST", "/v1/agents", { body, timeoutMs: 90_000 });
+    } catch (error) {
+      if (error instanceof ConnectorError && error.code === "CONFLICT" && input.idempotency_key) {
+        const id = grokAgentIdFromKey(input.idempotency_key);
+        const existing = await this.getGrokSession({ session_id: id });
+        this.store.rememberStart(input.idempotency_key, "grok", id);
+        return { ok: true, engine: "grok", runs_in_cloud: true, session_id: id, session_url: existing.session_url, tracked: existing.tracked, idempotent_replay: true };
+      }
+      if (!delivered.results.length) throw error;
+      const cause = error instanceof ConnectorError ? error : new ConnectorError("LAUNCH_UNCONFIRMED", "Check the Grok Build dashboard before retrying.");
+      throw new ConnectorError(cause.code, cause.message, { ...cause.details, attachments: delivered.results });
+    }
+    const id = created.agent?.id;
+    if (!id) throw new ConnectorError("LAUNCH_UNCONFIRMED", "Grok Build did not return an agent ID. Check the dashboard before retrying.");
+    const now = new Date().toISOString();
+    const tracked = this.store.upsertSession({
+      id, engine: "grok", repo, model, branch: input.branch, base_sha: input.base_sha, label: input.label,
+      session_url: created.agent?.url ?? grokSessionUrl(id),
+      title: input.name || input.prompt.slice(0, 120),
+      last_seen_status: mapGrokStatus(created.agent?.status, created.run?.status),
+      created_at: now, updated_at: now,
+    });
+    if (input.idempotency_key) this.store.rememberStart(input.idempotency_key, "grok", id);
+    return {
+      ok: true, engine: "grok", runs_in_cloud: true, session_id: id,
+      session_url: tracked.session_url, run_id: created.run?.id ?? created.agent?.latestRunId ?? null,
+      tracked, attachments: delivered.results,
+    };
+  }
+
+  private async sendGrokMessage(input: {
+    session_id: string;
+    message: string;
+    attachments?: Attachments;
+    repo?: string;
+  }): Promise<Record<string, unknown>> {
+    requireGrok();
+    const id = extractGrokSessionId(input.session_id) ?? input.session_id;
+    const target = this.store.getSession(id)?.repo ?? input.repo;
+    const delivered = await prepareAttachments(input.attachments, target);
+    const images = imageAttachments(input.attachments);
+    const prompt = { text: input.message + delivered.note, ...(images.length ? { images } : {}) };
+    try {
+      const created = await grokRequest<{ run?: GrokRun }>("POST", "/v1/agents/" + encodeURIComponent(id) + "/runs", {
+        body: { prompt }, timeoutMs: 45_000,
+      });
+      const existing = this.store.getSession(id);
+      if (existing) this.store.upsertSession({ ...existing, last_seen_status: "running" });
+      return {
+        ok: true, supported: true, engine: "grok", session_id: id,
+        session_url: grokSessionUrl(id), run_id: created.run?.id ?? null, attachments: delivered.results,
+      };
+    } catch (error) {
+      if (!(error instanceof ConnectorError) || error.code !== "AGENT_BUSY") throw error;
+      const steered = await grokRequest<{ delivery?: string; runId?: string }>(
+        "POST", "/v1/agents/" + encodeURIComponent(id) + "/runs",
+        { body: { prompt, delivery: "steer" }, timeoutMs: 45_000 },
+      );
+      return {
+        ok: true, supported: true, engine: "grok", session_id: id,
+        session_url: grokSessionUrl(id), delivery: steered.delivery ?? "steer",
+        run_id: steered.runId ?? null, attachments: delivered.results,
+      };
+    }
+  }
+
+  private async stopGrokSession(sessionId: string): Promise<Record<string, unknown>> {
+    requireGrok();
+    const id = extractGrokSessionId(sessionId) ?? sessionId;
+    const { agent, run } = await this.loadGrokSnapshot(id);
+    const runId = run?.id ?? agent.latestRunId;
+    if (!runId) throw new ConnectorError("SESSION_NOT_FOUND", "No active Grok Build run was found to cancel.");
+    await grokRequest("POST", "/v1/agents/" + encodeURIComponent(id) + "/runs/" + encodeURIComponent(runId) + "/cancel");
+    const tracked = this.store.getSession(id);
+    if (tracked) this.store.upsertSession({ ...tracked, last_seen_status: "cancelled" });
+    return { ok: true, supported: true, engine: "grok", session_id: id, run_id: runId, session_url: agent.url ?? grokSessionUrl(id), status: "cancelled" };
+  }
+
+  private async archiveGrokSession(sessionId: string, permanent: boolean): Promise<Record<string, unknown>> {
+    requireGrok();
+    const id = extractGrokSessionId(sessionId) ?? sessionId;
+    if (permanent) {
+      await grokRequest("DELETE", "/v1/agents/" + encodeURIComponent(id));
+      const tracked = this.store.getSession(id);
+      if (tracked) this.store.upsertSession({ ...tracked, last_seen_status: "archived" });
+      return { ok: true, supported: true, archived: false, deleted: true, engine: "grok", session_id: id, session_url: grokSessionUrl(id) };
+    }
+    await grokRequest("POST", "/v1/agents/" + encodeURIComponent(id) + "/archive");
+    const tracked = this.store.getSession(id);
+    if (tracked) this.store.upsertSession({ ...tracked, last_seen_status: "archived" });
+    return { ok: true, supported: true, archived: true, deleted: false, engine: "grok", session_id: id, session_url: grokSessionUrl(id), status: "archived" };
   }
 }

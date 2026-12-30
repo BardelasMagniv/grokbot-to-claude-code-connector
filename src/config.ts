@@ -71,10 +71,11 @@ export function httpConfig() {
   return { host, port, token };
 }
 
-const engine = z.enum(["claude", "codex"]);
+const engine = z.enum(["claude", "codex", "grok"]);
 const split = (value: string) => value.split(",").map(s => s.trim()).filter(Boolean);
 export const policy = {
-  order: z.array(engine).length(2).refine(a => a[0] !== a[1]).parse(split(env.ENGINE_ORDER || "claude,codex")),
+  order: z.array(engine).min(2).max(3).refine(a => new Set(a).size === a.length)
+    .parse(split(env.ENGINE_ORDER || "claude,codex")),
   fallback: z.array(z.enum(["unavailable", "exhausted", "quota_low"])).parse(
     split(env.ENGINE_FALLBACK ?? "unavailable,exhausted,quota_low")),
   low: integer("QUOTA_LOW_PCT", 10, 0, 100),
@@ -83,9 +84,9 @@ export const policy = {
 
 export function selectEngine(input: {
   simple_task?: boolean;
-  claude_available?: boolean; codex_available?: boolean;
-  claude_exhausted?: boolean; codex_exhausted?: boolean;
-  claude_remaining_pct?: number; codex_remaining_pct?: number;
+  claude_available?: boolean; codex_available?: boolean; grok_available?: boolean;
+  claude_exhausted?: boolean; codex_exhausted?: boolean; grok_exhausted?: boolean;
+  claude_remaining_pct?: number; codex_remaining_pct?: number; grok_remaining_pct?: number;
 }, rules = policy) {
   const prefer = input.simple_task && rules.simple;
   const order = prefer ? [prefer, ...rules.order.filter(e => e !== prefer)] : rules.order;
