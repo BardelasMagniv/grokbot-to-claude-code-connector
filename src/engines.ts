@@ -796,7 +796,9 @@ export class Engines {
       status: "queued",
       queued_commands: commands,
       tracked,
-      note: "Queued in the cloud session. The CLI confirms delivery only; check session_url to confirm the session applied the change.",
+      note: effort === "ultracode"
+        ? "Queued /effort ultracode through claude -p --cloud. Local -p accepts /effort ultracode, but this cloud follow-up only confirms delivery. Check session_url to see whether the running session applied it."
+        : "Queued in the cloud session. The CLI confirms delivery only; check session_url to confirm the session applied the change.",
     };
   }
 
@@ -839,7 +841,7 @@ export class Engines {
       slash_command: "/workflows",
       cli_output: queued.ok === true ? { ok: true, session_id: queued.session_id, session_url: queued.session_url } : queued,
       progress: null,
-      note: "Queued /workflows as a cloud follow-up. The official CLI confirms delivery only and does not return workflow progress text. /workflows opens an interactive progress view in the session; open session_url to inspect running or finished workflows.",
+      note: "This response only confirms that /workflows was queued. The official CLI does not return workflow progress text. Open session_url to inspect running or finished workflows.",
     };
   }
 
@@ -856,6 +858,16 @@ export class Engines {
         session_id: input.session_id,
         session_url: sessionUrlFor(input.engine, input.session_id),
       });
+    }
+    if (input.engine === "claude" && input.workflow === true) {
+      return {
+        ok: false,
+        supported: false,
+        engine: "claude",
+        session_id: input.session_id,
+        session_url: claudeSessionUrl(input.session_id),
+        reason: "Ultracode workflows can't be started on a follow-up message; start a new session with workflow: true or ultracode: true",
+      };
     }
     if (input.engine === "codex") {
       return {
@@ -874,10 +886,9 @@ export class Engines {
     }
     const target = this.store.getSession(input.session_id)?.repo ?? input.repo;
     const delivered = await prepareAttachments(input.attachments, target);
-    const message = withWorkflowKeyword(input.message, input.workflow === true);
     const res = await runCli(
       CLAUDE_BIN,
-      ["-p", (message.startsWith("-") ? " " : "") + message + delivered.note, "--cloud", input.session_id, "--output-format", "json"],
+      ["-p", (input.message.startsWith("-") ? " " : "") + input.message + delivered.note, "--cloud", input.session_id, "--output-format", "json"],
       { timeoutMs: 45_000 },
     );
 
@@ -929,11 +940,6 @@ export class Engines {
       session_id: id,
       session_url: url,
       attachments: delivered.results,
-      ...(input.workflow === true ? {
-        workflow: true,
-        prompt_prefix: "ultracode:",
-        workflow_note: "Prefixed this message with ultracode:. Claude Code documents that the keyword does not start a workflow when the prompt is delivered with -p, which is how this connector queues cloud follow-ups. Open session_url if the run does not start as a workflow.",
-      } : {}),
     };
   }
 

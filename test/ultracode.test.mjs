@@ -112,17 +112,19 @@ test("Claude workflow start prefixes only that prompt", async () => {
   assert.doesNotMatch(launchCommand(), /ultracode:/);
 });
 
-test("Claude send_message workflow prefixes one follow-up and reports the -p limitation", async () => {
+test("Claude send_message workflow returns an error and does not queue a follow-up", async () => {
   const service = engines();
   await service.startSession({ engine: "claude", repo: "sample/project", prompt: "Review" });
+  calls.length = 0;
   const sent = await service.sendMessage({
     engine: "claude", session_id: claudeId, message: "Check auth", workflow: true,
   });
-  assert.equal(sent.workflow, true);
-  assert.match(sent.workflow_note, /-p/);
-  const follow = calls.filter(c => c.bin === "fake-claude" && c.args.includes("-p")).at(-1);
-  assert.equal(follow.args[1], "ultracode: Check auth");
+  assert.equal(sent.ok, false);
+  assert.equal(sent.supported, false);
+  assert.equal(sent.reason, "Ultracode workflows can't be started on a follow-up message; start a new session with workflow: true or ultracode: true");
+  assert.equal(calls.length, 0);
   const plain = await service.sendMessage({ engine: "claude", session_id: claudeId, message: "Check auth" });
+  assert.equal(plain.ok, true);
   assert.equal(plain.workflow, undefined);
   assert.equal(calls.filter(c => c.bin === "fake-claude" && c.args.includes("-p")).at(-1).args[1], "Check auth");
 });
@@ -148,7 +150,9 @@ test("set_session_model accepts effort ultracode and set_default_model keeps ult
     engine: "claude", session_id: claudeId, model: "opus", effort: "ultracode",
   });
   assert.deepEqual(changed.queued_commands, ["/model opus", "/effort ultracode"]);
+  assert.equal(changed.status, "queued");
   assert.equal(changed.tracked.ultracode, true);
+  assert.match(changed.note, /only confirms delivery/);
 });
 
 test("default ultracode launches later Claude starts without changing stored effort", async () => {
@@ -172,6 +176,7 @@ test("send_slash_command queues bundled workflows and get_session can request /w
   const listed = await service.getSession({ engine: "claude", session_id: claudeId, repo: "sample/project", workflows: true });
   assert.equal(listed.workflows.queued, true);
   assert.equal(listed.workflows.progress, null);
+  assert.match(listed.workflows.note, /only confirms that \/workflows was queued/);
   assert.match(listed.workflows.note, /does not return workflow progress text/);
   const follow = calls.filter(c => c.bin === "fake-claude" && c.args.includes("-p")).at(-1);
   assert.equal(follow.args[1], "/workflows");

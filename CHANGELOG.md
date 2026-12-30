@@ -3,8 +3,8 @@
 ## 1.2.0
 
 - Add optional Claude Code ultracode and dynamic workflow controls on the existing tools. Defaults stay off, and Claude, Codex and Grok Build tool names and ordinary starts are unchanged.
-- `start_session` accepts `ultracode` and `workflow`. `send_message` accepts `workflow`. `set_session_model` and `set_default_model` accept effort `ultracode`. Default ultracode is a separate boolean and stays off unless set.
-- `send_slash_command` can queue bundled or saved workflows such as `deep-research`. `get_session` accepts `workflows` to queue `/workflows`. The CLI confirms delivery only and does not return workflow progress text.
+- `start_session` accepts `ultracode` and `workflow`. `send_message` rejects `workflow: true` because follow-ups go through `claude -p`, and the `ultracode` keyword does not start a workflow that way. `set_session_model` and `set_default_model` accept effort `ultracode`. Default ultracode is a separate boolean and stays off unless set.
+- `send_slash_command` can queue bundled or saved workflows such as `deep-research`. `get_session` accepts `workflows` and only confirms that `/workflows` was queued. The CLI does not return workflow progress text.
 - Codex and Grok Build return a clear not-supported result for these options.
 
 ## 1.1.0

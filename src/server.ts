@@ -92,7 +92,7 @@ export function createServer(engines: Engines) {
   }, args => engines.startSession(args));
   tool("send_message", "Queue a Claude follow-up. Codex Cloud follow-ups require the web UI.", {
     ...target, message: prompt, attachments, repo,
-    workflow: bool.describe("Claude only. Prefix this one message with the ultracode: keyword."),
+    workflow: bool.describe("Rejected on follow-ups. Claude Code does not start a workflow from the ultracode keyword when a message is queued with -p."),
   }, args => engines.sendMessage(args));
   tool("send_slash_command", "Queue a Claude slash command as a follow-up. Execution depends on cloud support.", {
     ...target, command: text, args: z.string().max(4000).optional(),
