@@ -3,7 +3,7 @@ import { z } from "zod";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { CloudEngine } from "./types.ts";
+import type { Engine } from "./types.ts";
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export type EffortInput = Effort | "ultracode";
@@ -14,7 +14,7 @@ export interface ModelDefault {
   ultracode: boolean;
 }
 
-export type ModelDefaults = Record<CloudEngine, ModelDefault>;
+export type ModelDefaults = Record<Engine, ModelDefault>;
 
 export const CODEX_MODEL_NOTE =
   "Codex Cloud may ignore CLI model and effort config. Confirm the model in the web UI.";
@@ -50,15 +50,21 @@ export class ModelDefaultsStore {
     const schema = z.object({
       claude: setting, codex: setting,
       grok: setting.optional().default({ model: null, effort: null, ultracode: false }),
+      opencode: setting.optional().default({ model: null, effort: null, ultracode: false }),
+      pi: setting.optional().default({ model: null, effort: null, ultracode: false }),
+      omp: setting.optional().default({ model: null, effort: null, ultracode: false }),
     });
     return load(this.filePath, data => schema.parse(data), {
       claude: { model: null, effort: null, ultracode: false },
       codex: { model: null, effort: null, ultracode: false },
       grok: { model: null, effort: null, ultracode: false },
+      opencode: { model: null, effort: null, ultracode: false },
+      pi: { model: null, effort: null, ultracode: false },
+      omp: { model: null, effort: null, ultracode: false },
     });
   }
 
-  set(engine: CloudEngine, model: string, effort?: Effort, ultracode?: boolean): ModelDefaults {
+  set(engine: Engine, model: string, effort?: Effort, ultracode?: boolean): ModelDefaults {
     const defaults = this.get();
     defaults[engine] = {
       model: validateModel(model),
@@ -70,11 +76,11 @@ export class ModelDefaultsStore {
   }
 }
 
-export function knownModels(engine: CloudEngine): string[] {
+export function knownModels(engine: Engine): string[] {
   if (engine === "claude") {
     return ["claude-opus-4-6", "default", "best", "fable", "opus", "sonnet", "haiku", "opus[1m]", "sonnet[1m]", "opusplan"];
   }
-  if (engine === "grok") {
+  if (engine === "grok" || engine === "opencode" || engine === "pi" || engine === "omp") {
     return [];
   }
   try {

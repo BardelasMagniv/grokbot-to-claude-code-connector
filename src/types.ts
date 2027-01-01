@@ -1,4 +1,6 @@
 export type CloudEngine = "claude" | "codex" | "grok";
+export type LocalEngine = "opencode" | "pi" | "omp";
+export type Engine = CloudEngine | LocalEngine;
 export type WebhookEventType =
   | "question"
   | "approval"
@@ -8,7 +10,7 @@ export type WebhookEventType =
 
 export interface TrackedSession {
   id: string;
-  engine: CloudEngine;
+  engine: Engine;
   repo: string;
   branch?: string;
   base_sha?: string;
@@ -26,10 +28,16 @@ export interface TrackedSession {
   ultracode?: boolean;
   model_change_status?: "launch_requested" | "queued";
   model_updated_at?: string;
+  working_dir?: string;
+  session_dir?: string;
+  server_url?: string;
+  server_password?: string;
+  agent?: string;
+  provider?: string;
 }
 
 export interface EngineCapabilityMatrix {
-  engine: CloudEngine;
+  engine: Engine;
   runs_in_cloud: boolean;
   capabilities: {
     start: { status: "SUPPORTED" | "PARTIAL" | "UNSUPPORTED"; detail: string };
@@ -45,7 +53,7 @@ export interface EngineCapabilityMatrix {
   };
 }
 
-export const CAPABILITY_MATRICES: Record<CloudEngine, EngineCapabilityMatrix> = {
+export const CAPABILITY_MATRICES: Record<Engine, EngineCapabilityMatrix> = {
   claude: {
     engine: "claude",
     runs_in_cloud: true,
@@ -181,6 +189,144 @@ export const CAPABILITY_MATRICES: Record<CloudEngine, EngineCapabilityMatrix> = 
       quota: {
         status: "PARTIAL",
         detail: "GET /v1/me reports API key identity. GET /v1/agents/{id}/usage reports token counts. Remaining plan quota is not exposed.",
+      },
+    },
+  },
+  opencode: {
+    engine: "opencode",
+    runs_in_cloud: false,
+    capabilities: {
+      start: {
+        status: "SUPPORTED",
+        detail: "Starts opencode serve in an isolated clone or worktree, creates a session, and sends the prompt with optional model, variant and agent.",
+      },
+      list: {
+        status: "SUPPORTED",
+        detail: "Lists sessions tracked by this connector. OpenCode's own session list is local to the serve process.",
+      },
+      status: {
+        status: "SUPPORTED",
+        detail: "GET /session/{id} plus GET /session/status from the session's headless server.",
+      },
+      read_output: {
+        status: "SUPPORTED",
+        detail: "GET /session/{id}/message returns the conversation. Diffs come from GET /session/{id}/diff or git diff in the workspace.",
+      },
+      steer_chat: {
+        status: "SUPPORTED",
+        detail: "POST /session/{id}/prompt_async sends a follow-up into the same session, including while a turn is running.",
+      },
+      slash_commands: {
+        status: "SUPPORTED",
+        detail: "POST /session/{id}/command runs an OpenCode slash command.",
+      },
+      approvals: {
+        status: "PARTIAL",
+        detail: "respond_approval needs permission_id. OPENCODE_AUTO=true tries to approve pending requests automatically.",
+      },
+      stop: {
+        status: "SUPPORTED",
+        detail: "POST /session/{id}/abort, with POST /api/session/{id}/interrupt as fallback.",
+      },
+      diff_pr: {
+        status: "SUPPORTED",
+        detail: "Session diff from the OpenCode server, falling back to git diff in the isolated workspace. No pull request is opened.",
+      },
+      quota: {
+        status: "UNSUPPORTED",
+        detail: "OpenCode providers list reports configured credentials only. Remaining quota is not exposed.",
+      },
+    },
+  },
+  pi: {
+    engine: "pi",
+    runs_in_cloud: false,
+    capabilities: {
+      start: {
+        status: "SUPPORTED",
+        detail: "Starts pi --mode rpc in an isolated clone or worktree with optional --model, --provider and --thinking.",
+      },
+      list: {
+        status: "SUPPORTED",
+        detail: "Lists sessions tracked by this connector.",
+      },
+      status: {
+        status: "SUPPORTED",
+        detail: "RPC get_state reports isStreaming, model and thinking level.",
+      },
+      read_output: {
+        status: "SUPPORTED",
+        detail: "RPC get_messages returns the conversation. Diffs come from git diff in the workspace.",
+      },
+      steer_chat: {
+        status: "SUPPORTED",
+        detail: "RPC steer while a turn is running, otherwise prompt.",
+      },
+      slash_commands: {
+        status: "PARTIAL",
+        detail: "Slash text is sent as a prompt. Built-in TUI commands are not executed.",
+      },
+      approvals: {
+        status: "UNSUPPORTED",
+        detail: "Pi has no permission approval protocol. The connector starts RPC with --approve for project trust.",
+      },
+      stop: {
+        status: "SUPPORTED",
+        detail: "RPC abort stops the current turn.",
+      },
+      diff_pr: {
+        status: "SUPPORTED",
+        detail: "git diff of the isolated workspace. No pull request is opened.",
+      },
+      quota: {
+        status: "UNSUPPORTED",
+        detail: "pi auth check reports credential readiness only.",
+      },
+    },
+  },
+  omp: {
+    engine: "omp",
+    runs_in_cloud: false,
+    capabilities: {
+      start: {
+        status: "SUPPORTED",
+        detail: "Starts omp --mode rpc --no-ui in an isolated clone or worktree. OMP_BIN selects the binary.",
+      },
+      list: {
+        status: "SUPPORTED",
+        detail: "Lists sessions tracked by this connector.",
+      },
+      status: {
+        status: "SUPPORTED",
+        detail: "RPC get_state after the ready frame.",
+      },
+      read_output: {
+        status: "SUPPORTED",
+        detail: "RPC get_messages and git diff of the workspace.",
+      },
+      steer_chat: {
+        status: "SUPPORTED",
+        detail: "RPC steer while a turn is running, otherwise prompt.",
+      },
+      slash_commands: {
+        status: "PARTIAL",
+        detail: "Slash text is sent as a prompt.",
+      },
+      approvals: {
+        status: "UNSUPPORTED",
+        detail: "Connector-started omp sessions use --auto-approve.",
+      },
+      stop: {
+        status: "SUPPORTED",
+        detail: "RPC abort stops the current turn.",
+      },
+      diff_pr: {
+        status: "SUPPORTED",
+        detail: "git diff of the isolated workspace. No pull request is opened.",
+      },
+      quota: {
+        status: "UNSUPPORTED",
+        detail: "omp --list-models reports available models only.",
       },
     },
   },

@@ -1,8 +1,10 @@
 # grokbot-to-claude-code-connector
 
-An Apache-2.0 MCP server for starting and monitoring Claude Code cloud sessions, OpenAI Codex Cloud tasks and Grok Build cloud agents. Queue follow-ups, inspect status, attach files and receive signed status events. Any MCP host can use the same 14 tools over stdio or stateless Streamable HTTP.
+An Apache-2.0 MCP server for starting and monitoring Claude Code cloud sessions, OpenAI Codex Cloud tasks, Grok Build cloud agents, and local OpenCode, pi and omp sessions. Queue follow-ups, inspect status, attach files and receive signed status events. Any MCP host can use the same 14 tools over stdio or stateless Streamable HTTP.
 
 Claude Code and Codex run the official CLIs under **your server account**. Grok Build uses the Cloud Agents API with `CURSOR_API_KEY`. Work runs in the provider's cloud. Access, usage charges, repository permissions and feature availability follow that account. Claude and Codex need no separate model API key. Grok Build stays disabled until the API key is set.
+
+OpenCode, pi and oh-my-pi (`omp`) run locally on the connector host. Each start uses an isolated Git clone, or a worktree from an allowed checkout. Follow-ups, model changes, stop, conversation reads and diffs stay on that local session.
 
 ## Capabilities
 
@@ -25,6 +27,20 @@ Claude Code and Codex run the official CLIs under **your server account**. Grok 
 
 CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands and terminal screens can change. A queued message confirms submission only. Claude's local background process controls do not cancel cloud sessions.
 
+## Local engines
+
+| Operation | OpenCode | pi | omp |
+| --- | --- | --- | --- |
+| Start | `opencode serve` in an isolated workspace, then `POST /session` and `prompt_async` | `pi --mode rpc` | `omp --mode rpc --no-ui` (`OMP_BIN`) |
+| Follow-up / steer | `POST /session/{id}/prompt_async` | RPC `steer` while streaming, otherwise `prompt` | Same RPC commands as pi |
+| Model and effort | `provider/model` plus `variant`; live switch via `/api/session/{id}/model` when the server supports it | `--model`, `--thinking`, RPC `set_model` and `set_thinking_level` | Same as pi |
+| Status and conversation | `/session/{id}`, `/session/status`, `/session/{id}/message` | RPC `get_state` and `get_messages` | Same as pi |
+| Diff | OpenCode session diff, else `git diff` in the workspace | `git diff` in the workspace | `git diff` in the workspace |
+| Stop / archive | `/session/{id}/abort`, then delete and stop the server | RPC `abort`, then stop the process | Same as pi |
+| Approvals | `respond_approval` needs `permission_id`. `OPENCODE_AUTO=true` tries to approve pending requests | Unsupported. Sessions start with `--approve` for project trust | Unsupported. Sessions start with `--auto-approve` |
+
+Checked against OpenCode 1.19.6, pi 1.12.0 and omp 19.9.1. Pass `working_dir` only for a checkout under `CHECKOUT_ALLOWED_DIRS`. Otherwise the connector clones `https://github.com/<repo>.git` into `STATE_DIR`.
+
 ## Setup from source
 
 1. Use a Linux host with [Node.js](https://nodejs.org/en/download) 22.12+ and npm. Install Git, Bash and util-linux (`/usr/bin/script`) from your system packages. The PTY implementation targets Linux. On other platforms use a Linux host or VM and connect over HTTP.
@@ -40,6 +56,9 @@ CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands 
    codex login
    codex login status
    codex cloud list --json --limit 1
+   opencode --version
+   pi --version
+   omp --version
    ```
 
 3. Connect the target GitHub repository to your provider. Enable [Claude Code on the web](https://claude.ai/code), create a [Codex Cloud environment](https://developers.openai.com/codex/cloud/environments/) for the repository and note its ID, or connect the repository in Grok Build so the Cloud Agents API can clone it. Confirm your account still has access to the CLI cloud workflow. For Claude PR/commit signals install the [GitHub CLI](https://cli.github.com/) and run `gh auth login`. Git delivery also requires a working Git author identity and HTTPS push credentials, for example via `gh auth setup-git`.
@@ -112,6 +131,9 @@ Use the host's custom MCP settings. Select stdio with the command and arguments 
 | `DEFAULT_REPO` | unset | GitHub owner/name or HTTPS GitHub repository URL |
 | `CODEX_DEFAULT_ENV_ID` | unset | Codex Cloud environment for starts |
 | `CLAUDE_BIN`, `CODEX_BIN`, `GH_BIN` | `claude`, `codex`, `gh` | Executable names on PATH or absolute paths, without arguments |
+| `OPENCODE_BIN`, `PI_BIN`, `OMP_BIN` | `opencode`, `pi`, `omp` | Local harness binaries |
+| `OPENCODE_AGENT` | unset | Default OpenCode agent for new local sessions |
+| `OPENCODE_AUTO` | `true` | Try to approve pending OpenCode permissions automatically |
 | `CURSOR_API_KEY` | unset | Grok Build Cloud Agents API key. Empty disables the engine. |
 | `CURSOR_API_BASE` | `https://api.cursor.com` | Optional API origin override for tests or proxies |
 | `CLAUDE_PERMISSION_MODE` | `auto` | Default permission mode for new Claude Code cloud sessions: `auto`, `acceptEdits`, `default`, `dontAsk`, `plan`. An unsupported value prevents startup. Restart the connector after changing it. |
@@ -121,7 +143,7 @@ Use the host's custom MCP settings. Select stdio with the command and arguments 
 | `MCP_TOKEN_FILE` | unset | File containing a plain token, read and trimmed on startup |
 | `POLL_INTERVAL_MS` | `180000` | Delay after a poll, 0 disables polling |
 | `CLAUDE_IDLE_ATTENTION_MIN` | `10` | Idle minutes before inferring attention may be needed |
-| `ENGINE_ORDER` | `claude,codex` | Two or three engines in preferred order. Add `grok` to include Grok Build. |
+| `ENGINE_ORDER` | `claude,codex` | Two to six engines in preferred order. Add `grok`, `opencode`, `pi` or `omp` as needed. |
 | `ENGINE_FALLBACK` | `unavailable,exhausted,quota_low` | Comma-separated reasons to skip an engine. Empty disables skipping. |
 | `QUOTA_LOW_PCT` | `10` | Inclusive low-quota threshold, integer 0–100 |
 | `SIMPLE_TASK_ENGINE` | unset | Put `claude`, `codex` or `grok` first for `simple_task: true` |
@@ -147,6 +169,12 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 | `start_session` | `{"engine":"claude","repo":"sample/project","prompt":"Audit every route","workflow":true}` |
 | `start_session` | `{"engine":"codex","repo":"sample/project","environment_id":"<env>","branch":"main","attempts":1,"prompt":"Review the parser"}` |
 | `start_session` | `{"engine":"grok","repo":"sample/project","branch":"main","prompt":"Add a regression test","auto_create_pr":true,"idempotency_key":"parser-test-1"}` |
+| `start_session` | `{"engine":"opencode","repo":"sample/project","prompt":"Add a regression test","model":"anthropic/claude-sonnet-4","effort":"high","agent":"build"}` |
+| `start_session` | `{"engine":"pi","repo":"sample/project","prompt":"Add a regression test","model":"anthropic/claude-sonnet-4","effort":"medium"}` |
+| `start_session` | `{"engine":"omp","repo":"sample/project","prompt":"Add a regression test","model":"anthropic/claude-sonnet-4"}` |
+| `send_message` | `{"engine":"opencode","session_id":"<ses_id>","message":"Also cover empty input"}` |
+| `set_session_model` | `{"engine":"pi","session_id":"<id>","model":"openai/gpt-5","effort":"high"}` |
+| `stop_session` | `{"engine":"omp","session_id":"<id>"}` |
 | `list_sessions` | `{"engine":"codex","limit":10,"env_id":"<env>"}` |
 | `list_sessions` | `{"engine":"all","label":"bugfix","status":"running","compact":true}` |
 | `get_session` | `{"engine":"codex","session_id":"<task>","include_diff":true,"attempt":1}` |
@@ -167,13 +195,13 @@ Use these JSON objects as MCP `tools/call` arguments. Replace angle-bracket plac
 | `stop_session` | `{"engine":"codex","session_id":"<task>"}` |
 | `archive_session` | `{"engine":"claude","session_id":"<id>"}` |
 
-`list_sessions` defaults to every configured engine. Grok Build is listed when `CURSOR_API_KEY` is set; otherwise the `grok` block reports that the engine is disabled. Pass the returned Codex or Grok `cursor` to fetch another page. Optional `label`, `status` and `compact` filter or shorten the rows. Claude picker rows lack IDs. Use `track_session` with the ID and exact title to enable monitoring. An untracked Claude lookup needs `repo` or a default. Picker titles can collide. A recent PR or commit can suggest completion even when work continues. Verify important decisions in the provider UI.
+`list_sessions` defaults to every configured engine. Grok Build is listed when `CURSOR_API_KEY` is set; otherwise the `grok` block reports that the engine is disabled. Local OpenCode, pi and omp blocks list sessions tracked by this connector. Pass the returned Codex or Grok `cursor` to fetch another page. Optional `label`, `status` and `compact` filter or shorten the rows. Claude picker rows lack IDs. Use `track_session` with the ID and exact title to enable monitoring. An untracked Claude lookup needs `repo` or a default. Picker titles can collide. A recent PR or commit can suggest completion even when work continues. Verify important decisions in the provider UI.
 
 `get_session` still accepts the original arguments. Optional `session_ids` returns a batch. `wait_ms` polls until the session finishes, needs input, or the timeout elapses, then returns a compact summary. `include_conversation` and `include_artifacts` add transcript or artifact data when the engine exposes it. Claude and Codex report those extras as unsupported instead of inventing a transcript.
 
 `start_session` accepts optional `idempotency_key`. A retry with the same key returns the original session instead of launching another. `auto_create_pr` applies to Grok Build only.
 
-Claude starts normally use an empty Git stub with the configured GitHub remote. Optional `working_dir` (alias `repo_dir`) selects an allowed checkout. Setting `allow_local_upload: true` with that checkout permits automated trust and repository upload prompts. Review the entire checkout before enabling this. `environment_id` can select a Claude self-hosted environment. `permission_mode` optionally overrides the Claude permission mode for one session. If omitted, the connector uses `CLAUDE_PERMISSION_MODE`, which defaults to `auto`. In auto mode, Claude Code runs actions after a background classifier checks them; this differs from bypassing permissions. `get_default_model` and `engine_status` show the configured Claude default. Codex sessions are unaffected. Both engines accept `base_sha` as context. New sessions use CLI model defaults until configured. Omitting effort on a default update preserves its previous value.
+Claude starts normally use an empty Git stub with the configured GitHub remote. Optional `working_dir` (alias `repo_dir`) selects an allowed checkout. Local OpenCode, pi and omp starts use the same allowed-checkout rule, or clone the repository when no checkout is passed. Setting `allow_local_upload: true` with that checkout permits automated trust and repository upload prompts. Review the entire checkout before enabling this. `environment_id` can select a Claude self-hosted environment. `permission_mode` optionally overrides the Claude permission mode for one session. If omitted, the connector uses `CLAUDE_PERMISSION_MODE`, which defaults to `auto`. Claude Code model defaults are unchanged. In auto mode, Claude Code runs actions after a background classifier checks them; this differs from bypassing permissions. `get_default_model` and `engine_status` show the configured Claude default. Codex sessions are unaffected. Both engines accept `base_sha` as context. New sessions use CLI model defaults until configured. Omitting effort on a default update preserves its previous value.
 
 Tool responses include JSON as text and structured content. Failures set MCP `isError`. Unsupported controls include the UI link in `error.details.session_url`, for example
 

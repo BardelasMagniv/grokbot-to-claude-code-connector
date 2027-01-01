@@ -153,6 +153,29 @@ export class Poller {
         console.error("Grok Build polling failed for " + session.id + ". Check CURSOR_API_KEY and API access.");
       }
     }
+    for (const engine of ["opencode", "pi", "omp"] as const) {
+      const localSessions = this.store.listSessions(engine)
+        .filter(s => !["finished", "error", "cancelled", "archived"].includes(s.last_seen_status.toLowerCase()));
+      for (const session of localSessions) {
+        if (this.stopped) break;
+        try {
+          const live = await this.engines.getSession({ engine, session_id: session.id });
+          const status = String(live.status ?? "unknown");
+          const tracked = this.store.getSession(session.id)!;
+          const event = mapGrokStatusToEvent(status);
+          if (event) this.webhook.enqueue({
+            engine, session_id: session.id, event,
+            summary: engine + " session " + session.id + " is " + status + ".",
+            label: tracked.label, session_url: String(live.session_url ?? tracked.session_url),
+            timestamp: new Date().toISOString(),
+            dedupe_key: [engine, session.id, event, status].join(":"),
+          });
+          if (tracked.last_seen_status !== status) this.store.upsertSession({ ...tracked, last_seen_status: status });
+        } catch {
+          console.error(engine + " polling failed for " + session.id + ". Check the local harness process and workspace.");
+        }
+      }
+    }
     if (!this.stopped && this.store.listSessions().length) this.store.setLastPollAt(new Date().toISOString());
   }
 }

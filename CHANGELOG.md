@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Add local OpenCode, pi and omp engines. Starts run in an isolated clone or allowed worktree. Follow-ups, model changes, stop, conversation reads and diffs use `opencode serve` or pi/omp RPC.
+- Keep the original 14 tools, Claude Code defaults (`opus` is unchanged; permission mode still defaults to `auto`) and `ENGINE_ORDER=claude,codex`.
+- `engine_status` reports installed version and auth for the new engines. Unsupported controls still return a structured reason.
+
 ## 1.2.0
 
 - Add optional Claude Code ultracode and dynamic workflow controls on the existing tools. Defaults stay off, and Claude, Codex and Grok Build tool names and ordinary starts are unchanged.

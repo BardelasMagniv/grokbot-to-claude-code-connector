@@ -5,7 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { httpConfig, maxBytes, name, pollMs, stateDir, version, claudeBin, codexBin } from "./config.ts";
+import { httpConfig, maxBytes, name, pollMs, stateDir, version, claudeBin, codexBin, opencodeBin, piBin, ompBin } from "./config.ts";
 import { runCli } from "./cli.ts";
 import { Engines } from "./engines.ts";
 import { Poller } from "./poller.ts";
@@ -41,8 +41,10 @@ let cached: { until: number; value: Promise<Record<string, boolean>> } | undefin
 function availability() {
   if (!cached || cached.until <= Date.now()) {
     const check = async (bin: string) => (await runCli(bin, ["--version"], { timeoutMs: 3000, readOnly: true })).exitCode === 0;
-    cached = { until: Date.now() + 30000, value: Promise.all([check(claudeBin), check(codexBin)])
-      .then(([claude, codex]) => ({ claude, codex, grok: Boolean((process.env.CURSOR_API_KEY || "").trim()) })) };
+    cached = { until: Date.now() + 30000, value: Promise.all([check(claudeBin), check(codexBin), check(opencodeBin), check(piBin), check(ompBin)])
+      .then(([claude, codex, opencode, pi, omp]) => ({
+        claude, codex, grok: Boolean((process.env.CURSOR_API_KEY || "").trim()), opencode, pi, omp,
+      })) };
   }
   return cached.value;
 }
