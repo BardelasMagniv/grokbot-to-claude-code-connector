@@ -2,9 +2,15 @@
 
 ## 1.3.0
 
+- Add optional Codex Cloud mode: `start_session` with `engine: "codex"` and `codex_mode: "cloud"` starts `codex exec --cloud` with the chosen model and effort. Follow-ups, mid-turn steering, stop and session-only model changes go through `codex resume --cloud` in a detached tmux session. `get_session` reports the model and effort shown in that terminal view. Diff and approvals return a structured unsupported result with the reason. Local Codex stays the default. Requires Codex CLI 0.175.0 or newer and tmux.
+
 - Add local OpenCode, pi and omp engines. Starts run in an isolated clone or allowed worktree. Follow-ups, model changes, stop, conversation reads and diffs use `opencode serve` or pi/omp RPC.
 - Keep the original 14 tools, Claude Code defaults (`opus` is unchanged; permission mode still defaults to `auto`) and `ENGINE_ORDER=claude,codex`.
 - `engine_status` reports installed version and auth for the new engines. Unsupported controls still return a structured reason.
+- Run Codex sessions locally with `codex exec` in an isolated clone, so `model` and `effort` are applied per session and as defaults. Effort adds `ultra`, the highest Codex level.
+- `get_session` reports the model and effort confirmed from the Codex session record, plus status, conversation and diff for local Codex sessions.
+- Add follow-ups (`codex exec resume`, queued while a turn runs), stop, archive and model changes for local Codex sessions. Legacy Codex Cloud task IDs stay readable and return a clear unsupported result for controls.
+- List Codex models with their supported efforts in `get_default_model` and `engine_status`.
 
 ## 1.2.0
 

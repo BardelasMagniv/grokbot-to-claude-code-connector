@@ -1,3 +1,4 @@
+import { findLocalMeta, getLocalCodex } from "./codex-local.ts";
 import type { Engines } from "./engines.ts";
 import type { StateStore } from "./state.ts";
 import type { WebhookEventType } from "./types.ts";
@@ -77,8 +78,23 @@ export class Poller {
   }
 
   async pollOnce() {
+    // Local Codex sessions (codex exec on the connector host).
+    for (const tracked of this.store.listSessions("codex")) {
+      if (!findLocalMeta(tracked.id)) continue;
+      const live = await getLocalCodex(tracked.id, {});
+      const next = String(live.status ?? "unknown");
+      if (next === tracked.last_seen_status) continue;
+      this.store.upsertSession({ ...tracked, last_seen_status: next });
+      const event = next === "finished" ? "finished" : next === "error" || next === "stopped" ? "error" : null;
+      if (event) this.webhook.enqueue({
+        engine: "codex", session_id: tracked.id, event,
+        summary: "Codex session " + tracked.id + " is " + next + " (model " + String(live.confirmed_model ?? "?") + ", effort " + String(live.confirmed_effort ?? "?") + ").",
+        label: tracked.label, session_url: tracked.session_url, timestamp: new Date().toISOString(),
+        dedupe_key: ["codex-local", tracked.id, next, String(Array.isArray(live.turns) ? live.turns.length : 0)].join(":"),
+      });
+    }
     const remaining = new Set(this.store.listSessions("codex")
-      .filter(s => !["ready", "completed", "done", "finished", "error", "failed", "cancelled"].includes(s.last_seen_status.toLowerCase()))
+      .filter(s => !findLocalMeta(s.id) && !["ready", "completed", "done", "finished", "error", "failed", "cancelled"].includes(s.last_seen_status.toLowerCase()))
       .map(s => s.id));
     const seen = new Set<string>();
     let cursor: string | undefined;

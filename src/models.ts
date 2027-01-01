@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Engine } from "./types.ts";
 
-export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type EffortInput = Effort | "ultracode";
 
 export interface ModelDefault {
@@ -17,7 +17,7 @@ export interface ModelDefault {
 export type ModelDefaults = Record<Engine, ModelDefault>;
 
 export const CODEX_MODEL_NOTE =
-  "Codex Cloud may ignore CLI model and effort config. Confirm the model in the web UI.";
+  "Codex sessions run locally on the connector host with codex exec in an isolated clone, which applies the chosen model (-m) and effort (-c model_reasoning_effort=...). get_session reports confirmed_model and confirmed_effort from the Codex session record. Pass codex_mode: cloud to run on Codex Cloud instead (codex exec --cloud, controlled through codex resume --cloud in tmux). Codex has no 'pro' effort; the highest is 'ultra' on models that list it.";
 
 export function validateModel(model: string): string {
   if (typeof model !== "string" || model.trim().length === 0) {

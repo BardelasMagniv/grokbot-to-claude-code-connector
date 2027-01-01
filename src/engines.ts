@@ -19,6 +19,30 @@ import {
   stopLocalSession,
 } from "./local.ts";
 import type { WebhookNotifier } from "./webhook.ts";
+import {
+  archiveLocalCodex,
+  codexModelCatalog,
+  findLocalMeta,
+  getLocalCodex,
+  isLocalCodexId,
+  listLocalCodex,
+  sendLocalCodex,
+  setLocalCodexModel,
+  startLocalCodex,
+  stopLocalCodex,
+  validateCodexChoice,
+} from "./codex-local.ts";
+import {
+  archiveCloudCodex,
+  cloudApprovalUnsupported,
+  getCloudCodex,
+  isCloudCodexId,
+  listCloudCodex,
+  sendCloudCodex,
+  setCloudCodexModel,
+  startCloudCodex,
+  stopCloudCodex,
+} from "./codex-cloud.ts";
 import { CODEX_MODEL_NOTE, knownModels, validateModel, type Effort, type EffortInput } from "./models.ts";
 import {
   extractGrokSessionId,
@@ -199,6 +223,7 @@ export class Engines {
           },
           quota_note: "Codex CLI does not expose remaining quota via CLI.",
           capabilities: CAPABILITY_MATRICES.codex,
+          runtime: "local codex exec in an isolated clone (model and effort applied and confirmed)",
         },
         grok,
         ...local,
@@ -289,7 +314,9 @@ export class Engines {
       if (live.error && target === "codex") throw live.error;
       const trackedById = new Map(this.store.listSessions("codex").map((s) => [s.id, s]));
       result.codex = {
-        source: "codex_cloud_cli_live",
+        source: "local_codex_exec_sessions+codex_cloud_sessions+legacy_codex_cloud_cli_live",
+        local_sessions: await listLocalCodex(),
+        cloud_sessions: await listCloudCodex(),
         error: live.error?.message ?? null,
         cursor: live.cursor,
         sessions: live.tasks.map((t) => {
@@ -428,6 +455,20 @@ export class Engines {
       };
     }
 
+    if (isCloudCodexId(input.session_id)) {
+      return getCloudCodex(input.session_id, {
+        include_diff: input.include_diff,
+        include_conversation: input.include_conversation,
+        conversation_limit: input.conversation_limit,
+      });
+    }
+    if (isLocalCodexId(input.session_id)) {
+      return getLocalCodex(input.session_id, {
+        include_diff: input.include_diff,
+        include_conversation: input.include_conversation,
+        conversation_limit: input.conversation_limit,
+      });
+    }
     const statusRes = await runCli(CODEX_BIN, ["cloud", "status", input.session_id], {
       readOnly: true, timeoutMs: 30_000,
     });
@@ -485,7 +526,7 @@ export class Engines {
     branch?: string;
     base_sha?: string;
     model?: string;
-    effort?: "low" | "medium" | "high" | "xhigh" | "max";
+    effort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
     permission_mode?: string;
     environment_id?: string;
     name?: string;
@@ -500,6 +541,7 @@ export class Engines {
     workflow?: boolean;
     agent?: string;
     provider?: string;
+    codex_mode?: "local" | "cloud";
   }): Promise<Record<string, unknown>> {
     if (input.idempotency_key) {
       const prior = this.store.getStart(input.idempotency_key);
@@ -533,6 +575,53 @@ export class Engines {
       return started;
     }
     if (input.engine === "grok") return this.startGrokSession(input, repo);
+    if (input.engine === "codex") {
+      const codexDefaults = this.store.modelDefaults.get().codex;
+      const codexModel = input.model || codexDefaults.model || undefined;
+      const codexEffort = input.effort || codexDefaults.effort || undefined;
+      const problem = validateCodexChoice(codexModel, codexEffort);
+      if (problem) return { ok: false, engine: "codex", error: problem };
+      if (input.codex_mode === "cloud") {
+        const cloud = await startCloudCodex({ prompt: input.prompt, model: codexModel, effort: codexEffort, environment_id: input.environment_id, name: input.name });
+        if (cloud.ok !== true || typeof cloud.session_id !== "string") return cloud;
+        const nowCloud = new Date().toISOString();
+        const trackedCloud = this.store.upsertSession({
+          id: cloud.session_id, engine: "codex", runtime: "cloud", repo,
+          model: codexModel, effort: codexEffort, label: input.label,
+          session_url: String(cloud.session_url),
+          title: input.name || input.prompt.slice(0, 120),
+          last_seen_status: String(cloud.status ?? "running"),
+          created_at: nowCloud, updated_at: nowCloud,
+        });
+        if (input.idempotency_key) this.store.rememberStart(input.idempotency_key, "codex", trackedCloud.id);
+        return { ...cloud, tracked: trackedCloud };
+      }
+      const deliveredLocal = await prepareAttachments(input.attachments, repo);
+      const local = await startLocalCodex({
+        prompt: (input.base_sha ? "[Base SHA: " + input.base_sha + "]\n\n" : "") + input.prompt + deliveredLocal.note,
+        repo,
+        branch: input.branch,
+        base_sha: input.base_sha,
+        model: codexModel,
+        effort: codexEffort,
+        name: input.name,
+      });
+      if (local.ok !== true || typeof local.session_id !== "string") return { ...local, attachments: deliveredLocal.results };
+      const nowLocal = new Date().toISOString();
+      const trackedLocal = this.store.upsertSession({
+        id: local.session_id, engine: "codex", runtime: "local", repo,
+        model: codexModel, effort: codexEffort,
+        branch: typeof local.branch === "string" ? local.branch : input.branch,
+        base_sha: typeof local.base_sha === "string" ? local.base_sha : input.base_sha,
+        label: input.label,
+        session_url: String(local.session_url),
+        title: input.name || input.prompt.slice(0, 120),
+        last_seen_status: String(local.status ?? "running"),
+        created_at: nowLocal, updated_at: nowLocal,
+      });
+      if (input.idempotency_key) this.store.rememberStart(input.idempotency_key, "codex", trackedLocal.id);
+      return { ...local, tracked: trackedLocal, attachments: deliveredLocal.results };
+    }
     const envId = input.environment_id || process.env.CODEX_DEFAULT_ENV_ID;
     const claude = input.engine === "claude";
     if (!claude && !envId) throw new ConnectorError("ENV_REQUIRED", "Pass environment_id or set CODEX_DEFAULT_ENV_ID.");
@@ -641,7 +730,7 @@ export class Engines {
       defaults: engine ? { [engine]: defaults[engine] } : defaults,
       known_models: Object.fromEntries(engines.map((e) => [e, knownModels(e)])),
       note: "Known models are suggestions only; any non-empty model name is accepted. A null default means the engine's own CLI default is used.",
-      ...(engines.includes("codex") ? { codex_note: CODEX_MODEL_NOTE } : {}),
+      ...(engines.includes("codex") ? { codex_note: CODEX_MODEL_NOTE, codex_models: codexModelCatalog(), codex_efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] } : {}),
       ...(engines.includes("grok") ? { grok_note: grokEnabled()
         ? "Call engine_status or get_default_model after setting CURSOR_API_KEY; live Grok Build models come from GET /v1/models."
         : "Grok Build is disabled until CURSOR_API_KEY is set." } : {}),
@@ -651,6 +740,13 @@ export class Engines {
   setDefaultModel(input: { engine: Engine; model: string; effort?: EffortInput; ultracode?: boolean }): Record<string, unknown> {
     if (input.engine !== "claude" && (input.ultracode === true || input.effort === "ultracode")) {
       return unsupportedOnEngine(input.engine, "Ultracode");
+    }
+    if (input.engine === "codex") {
+      const problem = validateCodexChoice(input.model, input.effort);
+      if (problem) return { ok: false, engine: "codex", error: problem };
+    }
+    if (input.engine !== "codex" && input.effort === "ultra") {
+      return { ok: false, engine: input.engine, error: "effort ultra is a Codex level." };
     }
     if (input.effort === "ultracode" && input.ultracode === false) {
       throw new ConnectorError("INVALID_ARGUMENT", "effort ultracode cannot be combined with ultracode false.");
@@ -686,6 +782,8 @@ export class Engines {
           requested_effort: input.effort,
         });
       }
+      if (isCloudCodexId(input.session_id)) return setCloudCodexModel(input.session_id, model, input.effort);
+      if (isLocalCodexId(input.session_id)) return setLocalCodexModel(input.session_id, model, input.effort);
       const tracked = this.store.getSession(input.session_id);
       return {
         ok: false,
@@ -695,7 +793,7 @@ export class Engines {
         session_url: tracked?.session_url ?? codexTaskUrl(input.session_id),
         requested_model: model,
         requested_effort: input.effort ?? null,
-        reason: "Codex Cloud CLI cannot change the model or effort of an existing cloud task. Use session_url in the ChatGPT Codex web UI.",
+        reason: "This is a legacy Codex Cloud task id. Legacy Codex Cloud no longer accepts changes, and its CLI cannot change model or effort. Start a new Codex session instead.",
       };
     }
     if (input.engine === "grok") {
@@ -910,13 +1008,15 @@ export class Engines {
       };
     }
     if (input.engine === "codex") {
+      if (isCloudCodexId(input.session_id)) return sendCloudCodex(input.session_id, input.message);
+      if (isLocalCodexId(input.session_id)) return sendLocalCodex(input.session_id, input.message);
       return {
         ok: false,
         supported: false,
         engine: "codex",
         session_id: input.session_id,
         session_url: codexTaskUrl(input.session_id),
-        reason: "codex cloud CLI has no follow-up/steering subcommand. Follow up via session_url in ChatGPT Codex web UI.",
+        reason: "This is a legacy Codex Cloud task id. Legacy Codex Cloud no longer accepts follow-ups, and its CLI has no follow-up command. Start a new Codex session through this connector instead.",
       };
     }
     if (input.engine === "grok") return this.sendGrokMessage(input);
@@ -1039,6 +1139,9 @@ export class Engines {
     reason?: string;
     permission_id?: string;
   }): Record<string, unknown> | Promise<Record<string, unknown>> {
+    if (input.engine === "codex" && isCloudCodexId(input.session_id)) {
+      return { ...cloudApprovalUnsupported(input.session_id), requested_decision: input.decision };
+    }
     if (isLocalEngine(input.engine)) {
       return respondLocalApproval(this.store, { ...input, engine: input.engine });
     }
@@ -1062,6 +1165,8 @@ export class Engines {
   async stopSession(input: { engine: Engine; session_id: string }): Promise<Record<string, unknown>> {
     if (input.engine === "grok") return this.stopGrokSession(input.session_id);
     if (isLocalEngine(input.engine)) return stopLocalSession(this.store, input.engine, input.session_id);
+    if (input.engine === "codex" && isCloudCodexId(input.session_id)) return stopCloudCodex(input.session_id);
+    if (input.engine === "codex" && isLocalCodexId(input.session_id)) return stopLocalCodex(input.session_id);
     const url = sessionUrlFor(input.engine, input.session_id);
     return {
       ok: false,
@@ -1079,6 +1184,8 @@ export class Engines {
   async archiveSession(input: { engine: Engine; session_id: string; permanent?: boolean }): Promise<Record<string, unknown>> {
     if (input.engine === "grok") return this.archiveGrokSession(input.session_id, input.permanent === true);
     if (isLocalEngine(input.engine)) return archiveLocalSession(this.store, input.engine, input.session_id);
+    if (input.engine === "codex" && isCloudCodexId(input.session_id)) return archiveCloudCodex(input.session_id);
+    if (input.engine === "codex" && isLocalCodexId(input.session_id)) return archiveLocalCodex(input.session_id);
     const url = sessionUrlFor(input.engine, input.session_id);
     return {
       ok: false,

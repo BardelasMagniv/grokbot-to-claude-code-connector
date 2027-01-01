@@ -10,19 +10,19 @@ OpenCode, pi and oh-my-pi (`omp`) run locally on the connector host. Each start 
 
 | Operation | Claude Code cloud | Codex Cloud | Grok Build |
 | --- | --- | --- | --- |
-| Start | `claude --cloud` in a Linux PTY | `codex cloud exec --env` | `POST /v1/agents` with repo, ref, model, prompt, optional images and `autoCreatePR` |
-| List | Tracked sessions and picker titles | Live tasks, filter and pagination | `GET /v1/agents` |
+| Start | `claude --cloud` in a Linux PTY | Local `codex exec` in an isolated clone, with `model` and `effort` applied | `POST /v1/agents` with repo, ref, model, prompt, optional images and `autoCreatePR` |
+| List | Tracked sessions and picker titles | Local sessions, plus legacy Codex Cloud tasks | `GET /v1/agents` |
 | Status | Inferred from picker activity, GitHub PRs and commits | CLI status and available task metadata | Agent plus latest run, mapped to pending/running/finished/error/cancelled/archived |
-| Message | Queue via `claude -p … --cloud <id>` | Web UI only | Follow-up run, or steer if a run is already active |
+| Message | Queue via `claude -p … --cloud <id>` | `codex exec resume` on the same thread; queued if a turn is running | Follow-up run, or steer if a run is already active |
 | Slash commands | Queued as messages, execution varies. Bundled or saved workflows such as `/deep-research` use the same path | Unsupported | Unsupported; send a follow-up instead |
 | Ultracode workflows | Optional `ultracode` / `workflow` on start only. Follow-up `workflow: true` is rejected. `/effort ultracode` can be queued; `/workflows` only confirms the queue | Not supported | Not supported |
 | Start attachments | URL or opt-in Git branch | URL or opt-in Git branch | Same URL/Git delivery, plus image URLs or image base64 sent to the API |
 | Follow-up attachments | Same delivery as start | Unsupported, nothing uploaded | Same as start |
-| Diff | Correlated PR links only | Unified diff, optionally by attempt, first 60,000 characters | PR URL and branch from the run git snapshot; no unified diff |
-| Model and effort | Launch flags, queued changes for tracked sessions | Launch config hints may be ignored, no mid-task CLI change | Model on start from `GET /v1/models`; no mid-session model change |
+| Diff | Correlated PR links only | `git diff` against the starting commit, including new files | PR URL and branch from the run git snapshot; no unified diff |
+| Model and effort | Launch flags, queued changes for tracked sessions | Per session and as defaults; confirmed from the Codex session record; changeable from the next turn | Model on start from `GET /v1/models`; no mid-session model change |
 | Branch and base SHA | Prompt hints, no checkout guarantee | Branch flag, base SHA hint | `startingRef` from `branch` or `base_sha` |
-| Stop, archive, approvals | Web UI | Web UI where available | Cancel run, archive, or permanent delete. No approval endpoint |
-| Full conversation | Web UI | Web UI | Last N messages from the conversation API, with run replies as fallback |
+| Stop, archive, approvals | Web UI | Stop and archive supported for local sessions; runs never wait for approval | Cancel run, archive, or permanent delete. No approval endpoint |
+| Full conversation | Web UI | From the Codex session record (`include_conversation`) | Last N messages from the conversation API, with run replies as fallback |
 | Remaining quota | Caller supplies estimates | Caller supplies estimates | `GET /v1/me` identifies the key; remaining plan quota is not exposed |
 
 CLI help checked with Claude Code 2.1.358 and Codex CLI 0.173.0. Cloud commands and terminal screens can change. A queued message confirms submission only. Claude's local background process controls do not cancel cloud sessions.
@@ -70,7 +70,7 @@ Checked against OpenCode 1.19.6, pi 1.12.0 and omp 19.9.1. Pass `working_dir` on
    cp .env.example .env
    ```
 
-5. Edit `.env`. Set `DEFAULT_REPO` to your GitHub owner/name or pass `repo` with each start or registration. For Codex also set `CODEX_DEFAULT_ENV_ID` or supply `environment_id`. **Verify that the environment points at that repository.** The environment determines where Codex runs. The connector uses the repository argument for tracking and file delivery. For Grok Build set `CURSOR_API_KEY`. Leave it empty to keep that engine disabled.
+5. Edit `.env`. Set `DEFAULT_REPO` to your GitHub owner/name or pass `repo` with each start or registration. Codex no longer needs `CODEX_DEFAULT_ENV_ID`; Codex sessions clone the repository locally. Make sure `gh auth login` or Git can read the repository. **Verify that the environment points at that repository.** The environment determines where Codex runs. The connector uses the repository argument for tracking and file delivery. For Grok Build set `CURSOR_API_KEY`. Leave it empty to keep that engine disabled.
 6. Choose one transport per process.
 
    ```sh
@@ -208,6 +208,38 @@ Tool responses include JSON as text and structured content. Failures set MCP `is
 ```json
 {"ok":false,"error":{"code":"UNSUPPORTED","message":"Use the provider web UI.","retryable":false,"details":{"session_url":"<url>"}}}
 ```
+
+## Codex sessions
+
+Codex sessions run on the connector host, not in Codex Cloud. `start_session` with `engine: "codex"` clones `repo` (using `gh` when it is logged in, otherwise plain `git`) into `STATE_DIR/codex-sessions/`, checks out `branch` or `base_sha` when given, and starts `codex exec` there in the background. Legacy Codex Cloud stopped accepting new tasks from the CLI, and `codex exec --cloud` starts read-only threads whose model and effort cannot be confirmed, so neither is used. `environment_id` is ignored for Codex.
+
+**Model and effort.** Pass `model` and `effort` on `start_session`, or save defaults with `set_default_model`. Effort accepts `low`, `medium`, `high`, `xhigh`, `max` and `ultra`. `ultra` is the highest Codex level (maximum reasoning with automatic task delegation) and is offered only on models that list it. Codex has no `pro` effort level. A model that does not support the requested effort is rejected with the list of efforts it supports. `get_default_model` and `engine_status` return `codex_models`, the models from the Codex model cache with the efforts each one supports, and `codex_efforts`.
+
+The model is passed as `-m <model>` and the effort as `-c model_reasoning_effort="<effort>"`. `get_session` reports `confirmed_model` and `confirmed_effort` for each turn, read from the Codex session record, so you can check what actually ran.
+
+**Control.**
+
+- `send_message` continues the same thread with `codex exec resume`, using the session's model and effort. If a turn is still running, the follow-up is queued and starts automatically when that turn ends.
+- `stop_session` ends the running turn and drops queued follow-ups. A later `send_message` resumes the thread.
+- `set_session_model` changes the model and effort from the next turn.
+- `get_session` returns status (`running`, `finished`, `stopped`, `error`, `archived`), the last reply, and with `include_conversation: true` the conversation. `include_diff: true` returns the diff against the starting commit, including new files.
+- `archive_session` marks a stopped or finished session archived. Its checkout stays on disk.
+- `list_sessions` shows local sessions under `codex.local_sessions`.
+- Sessions run non-interactively with approvals off, inside a sandbox that can write only the checkout and its `.git`, with network access. The Codex process gets a minimal environment without the connector's secrets.
+
+Changes stay in the local checkout. The session does not push or open pull requests; deliver the diff separately. Legacy Codex Cloud task IDs (`task_...`) can still be read with `get_session`, but follow-ups, stop and model changes return a clear unsupported result for them.
+
+
+### Codex Cloud mode
+
+Pass `codex_mode: "cloud"` on `start_session` with `engine: "codex"` to run the session on Codex Cloud instead. Without it, Codex stays local, so existing calls behave as before. Cloud mode needs Codex CLI 0.175.0 or newer (checked with 0.180.0) and `tmux`.
+
+- **Start.** Runs `codex exec --cloud` with `-m <model>` and `--effort <effort>`. `environment_id` selects a saved Cloud environment with `--env`. The connector then opens `codex resume --cloud <thread>` in a detached tmux session. That terminal view is how later controls reach the thread.
+- **Model.** `get_session` reports `observed_model` and `observed_effort` from the status line of that terminal view. `set_session_model` uses `/model` in the terminal view and saves the choice for this session only, so the account default in `~/.codex/config.toml` is not changed. The new model is saved on the thread when the next turn runs. `codex exec resume --cloud` refuses `-m` ("Cloud resume uses the thread's saved environment and model"), which is why the terminal view is used. A model change is refused while a turn is running.
+- **Messages.** `send_message` types the message into the terminal view and presses Enter. When the thread is idle this starts a follow-up turn. When a turn is running, Enter steers that turn, and the reply reflects the new instruction. `codex exec resume --cloud` cannot do this: it fails with "remote thread already has an active turn".
+- **Stop.** `stop_session` sends Esc in the terminal view, which interrupts the active cloud turn. If the turn was started by `codex exec --cloud` and the view is not showing it, the connector sends SIGINT to that process, which also interrupts the cloud turn. A later `send_message` continues the same thread.
+- **Read.** `get_session` returns status (`running`, `finished`, `stopped`, `error`, `archived`), the observed model and effort, and with `include_conversation: true` the messages sent plus the terminal transcript. `list_sessions` shows cloud sessions under `codex.cloud_sessions`.
+- **Not available.** `include_diff: true` returns `diff_status: "unsupported"`: Codex CLI 0.175.0 removed `codex apply`, `codex exec --cloud` has no diff option, and the cloud workspace is remote. `respond_approval` returns unsupported because "Cloud conversations use server-selected permissions." Threads started by `codex exec --cloud` were read-only in testing (`touch` failed with "Read-only file system"), so do not rely on cloud mode to produce file changes. `codex queue` cannot address cloud threads ("no rollout found").
 
 ## Ultracode workflows
 

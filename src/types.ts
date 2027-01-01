@@ -24,7 +24,8 @@ export interface TrackedSession {
   updated_at: string;
   notes?: string;
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  effort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+  runtime?: "local" | "cloud";
   ultracode?: boolean;
   model_change_status?: "launch_requested" | "queued";
   model_updated_at?: string;

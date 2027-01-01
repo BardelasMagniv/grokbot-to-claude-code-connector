@@ -34,6 +34,7 @@ let fail = "";
 let main = "main";
 const claudeId = "cse_" + randomUUID();
 const codexId = "task_" + randomUUID();
+const codexThread = randomUUID();
 const repo = "sample/project";
 const video = { data_base64: "AQID", filename: "clip (!) 2.mp4", mime_type: "video/mp4" };
 const url = { url: "https://example.org/input.png" };
@@ -58,7 +59,11 @@ before(() => {
       const failed = fail && (args.includes(fail) || fail === bin);
       if (failed) child.stderr.write("network timeout");
       else if (args.includes("ls-remote") && main) child.stdout.write("ref: refs/heads/" + main + "\tHEAD\n");
-      else if (bin === "fake-codex") child.stdout.write("https://chatgpt.com/codex/tasks/" + codexId);
+      else if (bin === "fake-codex") {
+        const line = JSON.stringify({ type: "thread.started", thread_id: codexThread }) + "\n";
+        if (Array.isArray(options?.stdio) && typeof options.stdio[1] === "number") fs.writeSync(options.stdio[1], line);
+        else child.stdout.write("https://chatgpt.com/codex/tasks/" + codexId);
+      }
       else if (bin === "/usr/bin/script") child.stdout.write("https://claude.ai/code/" + claudeId);
       else if (bin === "fake-claude") child.stdout.write('{"ok":true}');
       child.emit("close", failed ? 1 : 0);
@@ -92,7 +97,8 @@ test("Codex start delivers a URL, image path and video bytes on one branch", asy
   const result = await engines().startSession({
     repo, engine: "codex", environment_id: "demo", prompt: "Review", attachments: [url, { path: image }, video],
   });
-  assert.equal(result.session_id, codexId);
+  assert.equal(result.session_id, codexThread);
+  assert.equal(result.runtime, "local");
   assert.deepEqual(staged, [Buffer.from([4, 5]), Buffer.from([1, 2, 3])]);
   const [link, photo, clip] = result.attachments;
   assert.equal(link.method, "url");
@@ -106,6 +112,7 @@ test("Codex start delivers a URL, image path and video bytes on one branch", asy
   assert.ok(!fs.existsSync(pushes[0].cwd));
   const launch = calls.at(-1);
   assert.equal(launch.bin, "fake-codex");
+  assert.equal(launch.args[0], "exec");
   assert.ok(launch.args.at(-1).includes(url.url) && launch.args.at(-1).includes(clip.path));
   assert.ok(!launch.args.includes("--image"));
 });
@@ -126,7 +133,7 @@ test("unsupported steering, invalid IDs and missing environment never publish fi
   const args = { engine: "codex", session_id: codexId, message: "More", attachments: [video], repo };
   assert.equal((await service.sendMessage(args)).supported, false);
   await assert.rejects(service.sendMessage({ ...args, engine: "claude" }), { code: "INVALID_SESSION" });
-  await assert.rejects(service.startSession({ ...args, prompt: "test" }), { code: "ENV_REQUIRED" });
+  // Codex no longer needs a cloud environment; legacy Codex task ids still cannot take follow-ups.
   assert.equal(calls.length, 0);
 });
 
@@ -160,10 +167,12 @@ test("unknown remote HEAD fails closed and a rejected push is never retried", as
 
 test("only transient reads retry, launches run once and timeouts kill the process group", async t => {
   fail = "fake-codex";
-  await assert.rejects(engines().startSession({ engine: "codex", environment_id: "demo", repo, prompt: "Review" }));
-  assert.equal(calls.length, 1);
+  const failedStart = await engines().startSession({ engine: "codex", repo, prompt: "Review" });
+  assert.equal(failedStart.ok, false);
+  assert.equal(calls.filter(c => c.bin === "fake-codex").length, 1);
+  const before = calls.length;
   await runCli(fail, ["cloud", "list"], { readOnly: true });
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length - before, 3);
   const kill = t.mock.method(process, "kill", () => true);
   assert.equal((await runCli("hang", [], { timeoutMs: 20 })).exitCode, 124);
   assert.deepEqual(kill.mock.calls[0].arguments, [-123456, "SIGKILL"]);

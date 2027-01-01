@@ -9,8 +9,8 @@ import { ConnectorError, failure } from "./errors.ts";
 const engine = z.enum(["claude", "codex", "grok", "opencode", "pi", "omp"]);
 const text = z.string().trim().min(1).max(500).regex(/^[^-\x00-\x1f][^\x00-\x1f]*$/);
 const prompt = z.string().trim().min(1).max(24000).regex(/^[^\0]+$/);
-const effort = z.enum(["low", "medium", "high", "xhigh", "max"]).optional();
-const effortOrUltracode = z.enum(["low", "medium", "high", "xhigh", "max", "ultracode"]).optional();
+const effort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]).optional().describe("Reasoning effort. ultra is Codex only and the highest Codex level.");
+const effortOrUltracode = z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]).optional();
 const repo = text.optional().describe("GitHub owner/name. Defaults to DEFAULT_REPO.");
 const target = { engine, session_id: z.string().min(1).max(500) };
 const metadata = { repo, branch: text.optional(), label: text.optional() };
@@ -22,13 +22,14 @@ function sessionId(engine: string, value: string) {
   const pattern = engine === "claude"
     ? /^(?:https:\/\/claude\.ai\/code\/)?((?:session|cse)_[a-zA-Z0-9_-]{8,})\/?(?:\?\S*)?$/
     : engine === "codex"
-      ? /^(?:https:\/\/chatgpt\.com\/codex\/tasks\/)?(task_[a-zA-Z0-9_-]{8,})\/?(?:\?\S*)?$/
+      ? /^(?:(?:https:\/\/chatgpt\.com\/codex\/tasks\/)?(task_[a-zA-Z0-9_-]{8,})|(?:codex-local:\/\/)?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))\/?(?:\?\S*)?$/
       : engine === "grok"
         ? /^(?:https:\/\/(?:www\.)?cursor\.com\/agents(?:\/|\?id=))?(bc[-_][a-zA-Z0-9_-]{6,})\/?(?:\?\S*)?$/
         : engine === "opencode"
           ? /^(?:local:\/\/opencode\/)?(ses[A-Za-z0-9_-]{8,})\/?(?:\?\S*)?$/
           : /^(?:local:\/\/(?:pi|omp)\/)?([A-Za-z0-9][A-Za-z0-9._-]{6,}[A-Za-z0-9])\/?(?:\?\S*)?$/;
-  const id = pattern.exec(value)?.[1];
+  const m = pattern.exec(value);
+  const id = m?.[1] ?? m?.[2];
   if (!id) throw new ConnectorError("INVALID_SESSION", "Pass a valid " + engine + " session ID or session URL.");
   return id;
 }
@@ -95,6 +96,7 @@ export function createServer(engines: Engines) {
     idempotency_key: text.optional().describe("Retry-safe start key. A repeated start with the same key returns the original session."),
     ultracode: bool.describe("Claude only. Launch with --effort ultracode when the CLI accepts it."),
     workflow: bool.describe("Claude only. Prefix this prompt with the ultracode: keyword."),
+    codex_mode: z.enum(["local", "cloud"]).optional().describe("Codex only. local (default): codex exec in an isolated clone. cloud: Codex Cloud via codex exec --cloud, with follow-ups, steering, stop and model changes."),
   }, args => engines.startSession(args));
   tool("send_message", "Send a follow-up or steering message. Codex Cloud follow-ups require the web UI.", {
     ...target, message: prompt, attachments, repo,
