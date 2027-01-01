@@ -3,7 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { z } from "zod";
 import { ConnectorError } from "./errors.ts";
-import type { CloudEngine } from "./types.ts";
+import type { CloudEngine, Engine } from "./types.ts";
 
 export const name = "grokbot-to-claude-code-connector";
 export const version = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
@@ -26,6 +26,11 @@ export function parseClaudePermissionMode(value?: string) {
 }
 export const claudePermissionMode = parseClaudePermissionMode(env.CLAUDE_PERMISSION_MODE);
 export const codexBin = env.CODEX_BIN || "codex";
+export const opencodeBin = env.OPENCODE_BIN || "opencode";
+export const piBin = env.PI_BIN || "pi";
+export const ompBin = env.OMP_BIN || "omp";
+export const opencodeAuto = (env.OPENCODE_AUTO ?? "true").toLowerCase() !== "false";
+export const opencodeAgent = env.OPENCODE_AGENT || undefined;
 export const pollMs = integer("POLL_INTERVAL_MS", 180000, 0);
 export const idleMinutes = integer("CLAUDE_IDLE_ATTENTION_MIN", 10);
 export const maxBytes = integer("MAX_ATTACHMENT_MB", 10, 1, 100) * 1024 * 1024;
@@ -71,10 +76,10 @@ export function httpConfig() {
   return { host, port, token };
 }
 
-const engine = z.enum(["claude", "codex", "grok"]);
+const engine = z.enum(["claude", "codex", "grok", "opencode", "pi", "omp"]);
 const split = (value: string) => value.split(",").map(s => s.trim()).filter(Boolean);
 export const policy = {
-  order: z.array(engine).min(2).max(3).refine(a => new Set(a).size === a.length)
+  order: z.array(engine).min(2).max(6).refine(a => new Set(a).size === a.length)
     .parse(split(env.ENGINE_ORDER || "claude,codex")),
   fallback: z.array(z.enum(["unavailable", "exhausted", "quota_low"])).parse(
     split(env.ENGINE_FALLBACK ?? "unavailable,exhausted,quota_low")),
@@ -85,17 +90,20 @@ export const policy = {
 export function selectEngine(input: {
   simple_task?: boolean;
   claude_available?: boolean; codex_available?: boolean; grok_available?: boolean;
+  opencode_available?: boolean; pi_available?: boolean; omp_available?: boolean;
   claude_exhausted?: boolean; codex_exhausted?: boolean; grok_exhausted?: boolean;
+  opencode_exhausted?: boolean; pi_exhausted?: boolean; omp_exhausted?: boolean;
   claude_remaining_pct?: number; codex_remaining_pct?: number; grok_remaining_pct?: number;
+  opencode_remaining_pct?: number; pi_remaining_pct?: number; omp_remaining_pct?: number;
 }, rules = policy) {
   const prefer = input.simple_task && rules.simple;
   const order = prefer ? [prefer, ...rules.order.filter(e => e !== prefer)] : rules.order;
-  const skipped: Partial<Record<CloudEngine, string>> = {};
+  const skipped: Partial<Record<Engine, string>> = {};
   for (const e of order) {
-    const remaining = input[`${e}_remaining_pct`];
+    const remaining = input[`${e}_remaining_pct` as keyof typeof input] as number | undefined;
     const flags = {
-      unavailable: input[`${e}_available`] === false,
-      exhausted: input[`${e}_exhausted`] || remaining === 0,
+      unavailable: input[`${e}_available` as keyof typeof input] === false,
+      exhausted: input[`${e}_exhausted` as keyof typeof input] === true || remaining === 0,
       quota_low: remaining !== undefined && remaining <= rules.low,
     };
     const reason = rules.fallback.find(key => flags[key]);

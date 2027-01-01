@@ -1,7 +1,7 @@
 import { cliError, runCli } from "./cli.ts";
 import { prepareAttachments, type Attachments } from "./attachments.ts";
 import { ConnectorError } from "./errors.ts";
-import { claudePermissionMode, claudePermissionModeSchema, allowedPath, attachmentMode, maxBytes, checkoutDirs, claudeBin as CLAUDE_BIN, codexBin as CODEX_BIN, policy, repository, stateDir } from "./config.ts";
+import { claudePermissionMode, claudePermissionModeSchema, allowedPath, attachmentMode, maxBytes, checkoutDirs, claudeBin as CLAUDE_BIN, codexBin as CODEX_BIN, opencodeAgent, policy, repository, stateDir } from "./config.ts";
 import { findClaudeCloudUrl, runClaudeCloudPty } from "./claude-pty.ts";
 import { ClaudeStatusMonitor, normalizeTitle } from "./claude-status.ts";
 import fs from "node:fs";
@@ -10,8 +10,14 @@ import type { StateStore } from "./state.ts";
 import {
   CAPABILITY_MATRICES,
   type CloudEngine,
+  type Engine,
   type TrackedSession,
 } from "./types.ts";
+import {
+  archiveLocalSession, getLocalSession, isLocalEngine, listLocalSessions, localEngineStatus,
+  respondLocalApproval, sendLocalMessage, sendLocalSlash, setLocalSessionModel, startLocalSession,
+  stopLocalSession,
+} from "./local.ts";
 import type { WebhookNotifier } from "./webhook.ts";
 import { CODEX_MODEL_NOTE, knownModels, validateModel, type Effort, type EffortInput } from "./models.ts";
 import {
@@ -54,11 +60,15 @@ export function extractCodexTaskId(raw: string): string | null {
   return m ? m[1] : null;
 }
 
-function sessionUrlFor(engine: CloudEngine, id: string): string {
+function sessionUrlFor(engine: Engine, id: string): string {
   switch (engine) {
     case "claude": return claudeSessionUrl(id);
     case "codex": return codexTaskUrl(id);
     case "grok": return grokSessionUrl(id);
+    case "opencode":
+    case "pi":
+    case "omp":
+      return "local://" + engine + "/" + id;
     default: {
       const exhaustive: never = engine;
       return exhaustive;
@@ -66,7 +76,7 @@ function sessionUrlFor(engine: CloudEngine, id: string): string {
   }
 }
 
-function unsupportedOnEngine(engine: CloudEngine, option: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+function unsupportedOnEngine(engine: Engine, option: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     ok: false,
     supported: false,
@@ -141,12 +151,13 @@ export class Engines {
   }
 
   async getEngineStatus(): Promise<Record<string, unknown>> {
-    const [claudeVer, claudeAuth, codexVer, codexAuth, grok] = await Promise.all([
+    const [claudeVer, claudeAuth, codexVer, codexAuth, grok, local] = await Promise.all([
       runCli(CLAUDE_BIN, ["--version"], { timeoutMs: 10_000, readOnly: true }),
       runCli(CLAUDE_BIN, ["auth", "status"], { timeoutMs: 15_000, readOnly: true }),
       runCli(CODEX_BIN, ["--version"], { timeoutMs: 10_000, readOnly: true }),
       runCli(CODEX_BIN, ["login", "status"], { timeoutMs: 15_000, readOnly: true }),
       this.grokEngineStatus(),
+      localEngineStatus(),
     ]);
 
     let claudeAuthParsed: Record<string, unknown> = { loggedIn: false };
@@ -190,6 +201,7 @@ export class Engines {
           capabilities: CAPABILITY_MATRICES.codex,
         },
         grok,
+        ...local,
       },
       default_models: this.effectiveDefaults(),
       webhook: this.webhook.getStatus(),
@@ -233,7 +245,7 @@ export class Engines {
   }
 
   async listSessions(input: {
-    engine?: "all" | CloudEngine;
+    engine?: "all" | Engine;
     env_id?: string;
     limit?: number;
     cursor?: string;
@@ -309,11 +321,15 @@ export class Engines {
       };
     }
 
+    for (const engine of ["opencode", "pi", "omp"] as const) {
+      if (target === "all" || target === engine) result[engine] = listLocalSessions(this.store, engine);
+    }
+
     return this.filterListedSessions(result, input);
   }
 
   async getSession(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id?: string;
     session_ids?: string[];
     repo?: string;
@@ -352,6 +368,9 @@ export class Engines {
     const tracked = this.store.getSession(input.session_id);
 
     if (input.engine === "grok") return this.getGrokSession(input as typeof input & { session_id: string });
+    if (isLocalEngine(input.engine)) {
+      return getLocalSession(this.store, { ...input, engine: input.engine, session_id: input.session_id });
+    }
 
     if (input.engine === "claude") {
       const id = extractClaudeSessionId(input.session_id) ?? input.session_id;
@@ -459,7 +478,7 @@ export class Engines {
   }
 
   async startSession(input: {
-    engine: CloudEngine;
+    engine: Engine;
     prompt: string;
     attachments?: Attachments;
     repo?: string;
@@ -479,6 +498,8 @@ export class Engines {
     idempotency_key?: string;
     ultracode?: boolean;
     workflow?: boolean;
+    agent?: string;
+    provider?: string;
   }): Promise<Record<string, unknown>> {
     if (input.idempotency_key) {
       const prior = this.store.getStart(input.idempotency_key);
@@ -488,8 +509,10 @@ export class Engines {
         }
         const tracked = this.store.getSession(prior.session_id);
         return {
-          ok: true, engine: input.engine, runs_in_cloud: true, session_id: prior.session_id,
-          session_url: tracked?.session_url ?? sessionUrlFor(input.engine, prior.session_id),
+          ok: true, engine: input.engine, runs_in_cloud: !isLocalEngine(input.engine), session_id: prior.session_id,
+          session_url: tracked?.session_url ?? (isLocalEngine(input.engine)
+            ? "local://" + input.engine + "/" + prior.session_id
+            : sessionUrlFor(input.engine, prior.session_id)),
           tracked: tracked ?? null, idempotent_replay: true,
         };
       }
@@ -497,6 +520,17 @@ export class Engines {
     const repo = repository(input.repo);
     if (input.engine !== "claude" && (input.ultracode === true || input.workflow === true)) {
       return unsupportedOnEngine(input.engine, "Ultracode workflows");
+    }
+    if (isLocalEngine(input.engine)) {
+      const defaults = this.store.modelDefaults.get()[input.engine];
+      const started = await startLocalSession(this.store, {
+        ...input, engine: input.engine, repo,
+        model: input.model || defaults.model || undefined,
+        effort: input.effort || defaults.effort || undefined,
+        agent: input.agent || (input.engine === "opencode" ? opencodeAgent : undefined),
+      });
+      if (input.idempotency_key) this.store.rememberStart(input.idempotency_key, input.engine, String(started.session_id));
+      return started;
     }
     if (input.engine === "grok") return this.startGrokSession(input, repo);
     const envId = input.environment_id || process.env.CODEX_DEFAULT_ENV_ID;
@@ -599,9 +633,9 @@ export class Engines {
     };
   }
 
-  getDefaultModels(engine?: CloudEngine): Record<string, unknown> {
+  getDefaultModels(engine?: Engine): Record<string, unknown> {
     const defaults = this.effectiveDefaults();
-    const engines: CloudEngine[] = engine ? [engine] : ["claude", "codex", "grok"];
+    const engines: Engine[] = engine ? [engine] : ["claude", "codex", "grok", "opencode", "pi", "omp"];
     return {
       ok: true,
       defaults: engine ? { [engine]: defaults[engine] } : defaults,
@@ -614,7 +648,7 @@ export class Engines {
     };
   }
 
-  setDefaultModel(input: { engine: CloudEngine; model: string; effort?: EffortInput; ultracode?: boolean }): Record<string, unknown> {
+  setDefaultModel(input: { engine: Engine; model: string; effort?: EffortInput; ultracode?: boolean }): Record<string, unknown> {
     if (input.engine !== "claude" && (input.ultracode === true || input.effort === "ultracode")) {
       return unsupportedOnEngine(input.engine, "Ultracode");
     }
@@ -631,12 +665,18 @@ export class Engines {
   }
 
   async setSessionModel(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id: string;
     model: string;
     effort?: EffortInput;
   }): Promise<Record<string, unknown>> {
     const model = validateModel(input.model);
+    if (isLocalEngine(input.engine)) {
+      if (input.effort === "ultracode") {
+        return unsupportedOnEngine(input.engine, "Ultracode", { session_id: input.session_id, requested_model: model });
+      }
+      return setLocalSessionModel(this.store, { engine: input.engine, session_id: input.session_id, model, effort: input.effort });
+    }
     if (input.engine === "codex") {
       if (input.effort === "ultracode") {
         return unsupportedOnEngine("codex", "Ultracode", {
@@ -846,7 +886,7 @@ export class Engines {
   }
 
   async sendMessage(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id: string;
     message: string;
     attachments?: Attachments;
@@ -880,6 +920,7 @@ export class Engines {
       };
     }
     if (input.engine === "grok") return this.sendGrokMessage(input);
+    if (isLocalEngine(input.engine)) return sendLocalMessage(this.store, { ...input, engine: input.engine });
 
     if (!/^(?:session|cse)_[A-Za-z0-9_-]{8,}$/.test(input.session_id)) {
       throw new ConnectorError("INVALID_SESSION", "Expected an existing Claude cloud session ID.");
@@ -944,11 +985,12 @@ export class Engines {
   }
 
   async sendSlashCommand(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id: string;
     command: string;
     args?: string;
   }): Promise<Record<string, unknown>> {
+    if (isLocalEngine(input.engine)) return sendLocalSlash(this.store, { ...input, engine: input.engine });
     if (input.engine === "codex") {
       return {
         ok: false,
@@ -991,11 +1033,15 @@ export class Engines {
   }
 
   respondApproval(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id: string;
     decision: "approve" | "deny";
     reason?: string;
-  }): Record<string, unknown> {
+    permission_id?: string;
+  }): Record<string, unknown> | Promise<Record<string, unknown>> {
+    if (isLocalEngine(input.engine)) {
+      return respondLocalApproval(this.store, { ...input, engine: input.engine });
+    }
     const url = sessionUrlFor(input.engine, input.session_id);
     const reason = input.engine === "claude"
       ? "Official claude CLI does not expose a cloud permission approval/denial command. Open session_url on claude.ai/code to approve or deny."
@@ -1013,8 +1059,9 @@ export class Engines {
     };
   }
 
-  async stopSession(input: { engine: CloudEngine; session_id: string }): Promise<Record<string, unknown>> {
+  async stopSession(input: { engine: Engine; session_id: string }): Promise<Record<string, unknown>> {
     if (input.engine === "grok") return this.stopGrokSession(input.session_id);
+    if (isLocalEngine(input.engine)) return stopLocalSession(this.store, input.engine, input.session_id);
     const url = sessionUrlFor(input.engine, input.session_id);
     return {
       ok: false,
@@ -1029,8 +1076,9 @@ export class Engines {
     };
   }
 
-  async archiveSession(input: { engine: CloudEngine; session_id: string; permanent?: boolean }): Promise<Record<string, unknown>> {
+  async archiveSession(input: { engine: Engine; session_id: string; permanent?: boolean }): Promise<Record<string, unknown>> {
     if (input.engine === "grok") return this.archiveGrokSession(input.session_id, input.permanent === true);
+    if (isLocalEngine(input.engine)) return archiveLocalSession(this.store, input.engine, input.session_id);
     const url = sessionUrlFor(input.engine, input.session_id);
     return {
       ok: false,
@@ -1048,7 +1096,7 @@ export class Engines {
   }
 
   trackSession(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id: string;
     repo?: string;
     branch?: string;
@@ -1063,8 +1111,12 @@ export class Engines {
         ? extractClaudeSessionId(input.session_id) ?? input.session_id
         : input.engine === "codex"
           ? extractCodexTaskId(input.session_id) ?? input.session_id
-          : extractGrokSessionId(input.session_id) ?? input.session_id;
-    const url = sessionUrlFor(input.engine, id);
+          : input.engine === "grok"
+            ? extractGrokSessionId(input.session_id) ?? input.session_id
+            : input.session_id;
+    const url = isLocalEngine(input.engine)
+      ? (this.store.getSession(id)?.session_url ?? "local://" + input.engine + "/" + id)
+      : sessionUrlFor(input.engine, id);
     return this.store.upsertSession({
       id,
       engine: input.engine,
@@ -1125,7 +1177,7 @@ export class Engines {
       if (input.status && status.toLowerCase() !== input.status.toLowerCase()) return false;
       return true;
     };
-    for (const engine of ["claude", "codex", "grok"] as const) {
+    for (const engine of ["claude", "codex", "grok", "opencode", "pi", "omp"] as const) {
       const block = result[engine] as { sessions?: Record<string, unknown>[] } | undefined;
       if (!block?.sessions) continue;
       block.sessions = block.sessions.filter(match);
@@ -1277,7 +1329,7 @@ export class Engines {
   }
 
   private async waitForSession(input: {
-    engine: CloudEngine;
+    engine: Engine;
     session_id: string;
     repo?: string;
     wait_ms?: number;
@@ -1318,7 +1370,7 @@ export class Engines {
   }
 
   private async startGrokSession(input: {
-    engine: CloudEngine;
+    engine: Engine;
     prompt: string;
     attachments?: Attachments;
     repo?: string;

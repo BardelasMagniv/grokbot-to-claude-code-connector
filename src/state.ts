@@ -1,9 +1,9 @@
 import { z } from "zod";
-import type { CloudEngine, TrackedSession } from "./types.ts";
+import type { Engine, TrackedSession } from "./types.ts";
 import { ModelDefaultsStore } from "./models.ts";
 import { load, save } from "./storage.ts";
 
-const engine = z.enum(["claude", "codex", "grok"]);
+const engine = z.enum(["claude", "codex", "grok", "opencode", "pi", "omp"]);
 const eventType = z.enum(["question", "approval", "finished", "yielded", "error"]);
 const event = z.object({
   engine, session_id: z.string(), event: eventType, summary: z.string(),
@@ -42,7 +42,7 @@ export class StateStore {
 
   private persist() { save(this.file, this.state); }
 
-  listSessions(engine?: CloudEngine): TrackedSession[] {
+  listSessions(engine?: Engine): TrackedSession[] {
     return Object.values(this.state.sessions).filter(s => !engine || s.engine === engine)
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }
@@ -98,7 +98,7 @@ export class StateStore {
     return Object.hasOwn(this.state.starts, key) ? this.state.starts[key] : undefined;
   }
 
-  rememberStart(key: string, engine: CloudEngine, sessionId: string) {
+  rememberStart(key: string, engine: Engine, sessionId: string) {
     this.state.starts[key] = { engine, session_id: sessionId, created_at: new Date().toISOString() };
     this.persist();
   }
