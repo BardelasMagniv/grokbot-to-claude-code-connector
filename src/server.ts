@@ -145,7 +145,8 @@ export function createServer(engines: Engines) {
     } catch (cause) {
       data = failure(cause);
     }
-    return { isError: data.ok === false, structuredContent: data, content: [{ type: "text", text: JSON.stringify(data) }] };
+    const serialized = JSON.stringify(data, (key, value) => key === "server_password" ? undefined : value);
+    return { isError: data.ok === false, structuredContent: JSON.parse(serialized) as Result, content: [{ type: "text", text: serialized }] };
   });
   return server;
 }

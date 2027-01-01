@@ -43,15 +43,26 @@ export function opencodeAuthHeader(password: string): string {
 async function request(server: OpenCodeServer, method: string, pathname: string, body?: unknown, timeoutMs = 30_000) {
   const url = new URL(pathname, server.url);
   if (!url.searchParams.has("directory")) url.searchParams.set("directory", server.cwd);
-  const response = await fetch(url, {
+  const options = {
     method,
     headers: {
       authorization: opencodeAuthHeader(server.password),
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  };
+  let response: Response;
+  try {
+    response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+  } catch {
+    try {
+      if (method !== "GET") throw new Error("Do not retry writes");
+      await sleep(200);
+      response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+    } catch {
+      throw new ConnectorError("CLI_FAILED", "OpenCode " + method + " " + pathname + " could not reach the server.", {}, method === "GET");
+    }
+  }
   const text = await response.text();
   let parsed: unknown = text;
   if (text) {
@@ -74,7 +85,10 @@ export async function startOpenCodeServer(cwd: string): Promise<OpenCodeServer> 
   });
   let output = "";
   const url = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new ConnectorError("CLI_TIMEOUT", "OpenCode serve did not report a listen URL.")), 20_000);
+    const timer = setTimeout(() => {
+      killGroup(child.pid);
+      reject(new ConnectorError("CLI_TIMEOUT", "OpenCode serve did not report a listen URL."));
+    }, 20_000);
     const onData = (chunk: Buffer | string) => {
       output += String(chunk);
       const found = parseOpenCodeListenUrl(output);
@@ -117,7 +131,7 @@ export function getOpenCodeServer(sessionId: string): OpenCodeServer | undefined
 
 export async function ensureOpenCodeServer(sessionId: string, cwd: string, existingUrl?: string, password?: string): Promise<OpenCodeServer> {
   const current = servers.get(sessionId);
-  if (current && !current.child.killed) return current;
+  if (current && !current.child.killed && current.child.exitCode == null && current.child.signalCode == null) return current;
   if (existingUrl && password) {
     try {
       const health = await fetch(existingUrl + "/global/health", {
@@ -186,10 +200,10 @@ export async function abortOpenCode(server: OpenCodeServer, sessionId: string) {
 export async function readOpenCodeSession(server: OpenCodeServer, sessionId: string) {
   const [session, statusMap, messages] = await Promise.all([
     request(server, "GET", "/session/" + encodeURIComponent(sessionId)) as Promise<Record<string, unknown>>,
-    request(server, "GET", "/session/status") as Promise<Record<string, { type?: string }>>,
+    request(server, "GET", "/session/status") as Promise<Record<string, { type?: string; message?: string; attempt?: number }>>,
     request(server, "GET", "/session/" + encodeURIComponent(sessionId) + "/message") as Promise<unknown>,
   ]);
-  return { session, status: statusMap?.[sessionId]?.type ?? "idle", messages };
+  return { session, status: statusMap?.[sessionId]?.type ?? "idle", messages, statusDetail: statusMap?.[sessionId] };
 }
 
 export async function readOpenCodeDiff(server: OpenCodeServer, sessionId: string): Promise<string> {
@@ -253,6 +267,10 @@ export async function openCodeEngineStatus() {
     installed: version.exitCode === 0,
     auth: { loggedIn, detail: text.trim().slice(0, 300) || null },
   };
+}
+
+export function stopUntrackedOpenCodeServer(server: OpenCodeServer) {
+  killGroup(server.child.pid);
 }
 
 export function extractOpenCodeMessages(raw: unknown, limit: number) {

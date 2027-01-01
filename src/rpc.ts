@@ -25,6 +25,7 @@ export class JsonlRpc {
   ready: RpcFrame | null = null;
   lastEvent: RpcFrame | null = null;
   closed = false;
+  stderr = "";
 
   constructor(bin: string, args: string[], cwd: string) {
     this.child = spawn(bin, args, {
@@ -33,11 +34,20 @@ export class JsonlRpc {
     this.child.stdout?.setEncoding("utf8");
     this.child.stdout?.on("data", chunk => this.push(String(chunk)));
     this.child.stderr?.setEncoding("utf8");
+    this.child.stderr?.on("data", (chunk: string) => {
+      this.stderr = (this.stderr + chunk).slice(-1500);
+    });
+    this.child.stdin?.on("error", () => { /* process exit is reported by close */ });
     this.child.on("error", () => this.failAll("CLI unavailable"));
     this.child.on("close", () => {
       this.closed = true;
-      this.failAll("RPC process exited");
+      this.failAll("RPC process exited" + this.diagnostic());
     });
+  }
+
+  private diagnostic() {
+    const detail = this.stderr.trim();
+    return detail ? ": " + detail : "";
   }
 
   private push(chunk: string) {
@@ -84,7 +94,7 @@ export class JsonlRpc {
       });
       this.child.once("close", () => {
         clearTimeout(timer);
-        reject(new ConnectorError("CLI_FAILED", "RPC process exited before it became ready."));
+        reject(new ConnectorError("CLI_FAILED", "RPC process exited before it became ready." + this.diagnostic()));
       });
     });
   }

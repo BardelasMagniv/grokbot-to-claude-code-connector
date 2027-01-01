@@ -170,6 +170,42 @@ test("unsupported local approvals stay structured", async () => {
   await service.archiveSession({ engine: "pi", session_id: started.session_id });
 });
 
+test("MCP tool output never includes the OpenCode server password", async () => {
+  const store = new StateStore(path.join(root, randomUUID(), "state.json"));
+  const service = new Engines(store, new WebhookNotifier(store));
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const server = createServer(service);
+  const client = new Client({ name: "test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    const text = result.content.map(part => part.text || "").join("\n");
+    return { result, text, data: result.structuredContent };
+  };
+  const started = await call("start_session", {
+    engine: "opencode", repo: "sample/project", prompt: "Add a parser test", working_dir: checkout,
+  });
+  const sessionId = started.data.session_id;
+  const password = store.getSession(sessionId)?.server_password;
+  assert.ok(password);
+  const outputs = [started];
+  outputs.push(await call("get_session", { engine: "opencode", session_id: sessionId, include_conversation: true, include_diff: true }));
+  outputs.push(await call("list_sessions", { engine: "opencode" }));
+  outputs.push(await call("send_message", { engine: "opencode", session_id: sessionId, message: "Also cover empty input" }));
+  outputs.push(await call("stop_session", { engine: "opencode", session_id: sessionId }));
+  for (const output of outputs) {
+    const blob = output.text + JSON.stringify(output.data);
+    assert.equal(blob.includes("server_password"), false);
+    assert.equal(blob.includes(password), false);
+    assert.equal(blob.includes("OPENCODE_SERVER_PASSWORD"), false);
+  }
+  await call("archive_session", { engine: "opencode", session_id: sessionId });
+  await client.close();
+  await server.close();
+});
+
 test("MCP tools still expose the original fourteen names", async () => {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");

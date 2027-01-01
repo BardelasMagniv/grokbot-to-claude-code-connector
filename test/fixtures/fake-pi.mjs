@@ -15,8 +15,16 @@ if (args.includes("--version")) {
   process.stdout.write(engine === "omp" ? "19.9.1\n" : "1.12.0\n");
   process.exit(0);
 }
+if (args.includes("--help")) {
+  process.stdout.write("Usage: " + engine + " --mode rpc --session-id <id> --session-dir <dir>\n");
+  process.exit(0);
+}
 if (args.includes("--list-models")) {
   process.stdout.write("anthropic/claude-sonnet-4\n");
+  process.exit(0);
+}
+if (args[0] === "models" && args.includes("--json")) {
+  process.stdout.write(JSON.stringify({ models: [{ provider: "anthropic", id: "claude-sonnet-4", selector: "anthropic/claude-sonnet-4" }] }) + "\n");
   process.exit(0);
 }
 if (args[0] === "auth" && args[1] === "check") {

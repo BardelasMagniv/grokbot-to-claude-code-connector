@@ -57,13 +57,21 @@ export async function workspaceDiff(dir: string): Promise<string> {
     timeoutMs: 30_000, readOnly: true,
   });
   if (result.exitCode) throw cliError("git diff", result, true);
-  const untracked = await runCli("git", ["-C", dir, "ls-files", "--others", "--exclude-standard"], {
+  const untracked = await runCli("git", ["-C", dir, "ls-files", "--others", "--exclude-standard", "-z"], {
     timeoutMs: 15_000, readOnly: true,
   });
-  const extra = untracked.stdout.trim();
-  const diff = result.stdout.slice(0, 60_000);
-  if (!extra) return diff;
-  return (diff + (diff ? "\n" : "") + "Untracked files:\n" + extra).slice(0, 60_000);
+  if (untracked.exitCode) throw cliError("git ls-files", untracked, true);
+  let diff = result.stdout.slice(0, 60_000);
+  for (const file of untracked.stdout.split("\0").filter(Boolean)) {
+    if (diff.length >= 60_000) break;
+    if (diff && !diff.endsWith("\n")) diff += "\n";
+    const added = await runCli("git", ["-C", dir, "diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", file], {
+      timeoutMs: 15_000,
+    });
+    if ((added.exitCode === 0 || added.exitCode === 1) && added.stdout) diff += added.stdout;
+    else if (added.exitCode !== 0) diff += "Untracked file: " + file + "\n";
+  }
+  return diff.slice(0, 60_000);
 }
 
 export function localSessionUrl(engine: string, sessionId: string, dir?: string): string {
